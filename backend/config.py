@@ -92,6 +92,14 @@ class Settings(BaseSettings):
     DRIFT_COOLDOWN_SECONDS: float = 45.0
     LATENCY_SLA_MS: float = 35.0
 
+    # Audio & Multimodal Kalman Sensor Fusion
+    AUDIO_ENABLED: bool = True
+    AUDIO_SOURCE: str = "default"  # default (mic) | synthetic | device name/index
+    AUDIO_SAMPLE_RATE: int = 16000
+    KALMAN_Q: float = 0.02
+    KALMAN_R_VISION: float = 0.08
+    KALMAN_R_AUDIO: float = 0.18
+
     def ensure_directories(self) -> None:
         """Create required runtime directories if missing."""
         for path in (

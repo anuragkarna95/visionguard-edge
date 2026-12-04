@@ -30,6 +30,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.alerts import AlertDispatcher
+from backend.audio_fusion import MultimodalKalmanFusion
 from backend.autonomous import AutonomousSupervisor
 from backend.config import Settings, settings
 from backend.database import InspectionDatabase
@@ -278,6 +279,45 @@ def run_autonomy_drift_eval(engine: PatchCoreEngine) -> dict[str, Any]:
         }
 
 
+def run_kalman_fusion_eval() -> dict[str, Any]:
+    """Pillar 5: Verify Multimodal Linear Kalman Filter noise suppression & cross-modal correlation."""
+    rng = np.random.default_rng(7)
+    kf = MultimodalKalmanFusion(process_noise_q=0.02, r_vision=0.08, r_audio=0.18, corr_window=60)
+
+    # True latent signal: calm (0.12) for 30 ticks, correlated fault (0.85) for 20 ticks, calm (0.12) for 20 ticks
+    true_sig = np.concatenate([np.full(30, 0.12), np.full(20, 0.85), np.full(20, 0.12)])
+    vis_obs = np.clip(true_sig + rng.normal(0.0, 0.08, size=true_sig.size), 0.0, 1.0)
+    aud_obs = np.clip(true_sig + rng.normal(0.0, 0.10, size=true_sig.size), 0.0, 1.0)
+
+    # Inject a single-frame false-positive visual glitch on frame 12 (audio stays calm)
+    vis_obs[12] = 0.88
+
+    fused_scores: list[float] = []
+    correlated_fault_hits = 0
+    final_corr = 0.0
+
+    for v, a in zip(vis_obs, aud_obs):
+        out = kf.update(float(v), float(a), threshold=0.55, dt=0.05)
+        fused_scores.append(float(out["kalman_score"]))
+        if out["fusion_state"] == "CORRELATED_FAULT":
+            correlated_fault_hits += 1
+        final_corr = float(out["vision_audio_corr"])
+
+    fused_arr = np.array(fused_scores, dtype=np.float64)
+    raw_vis_rmse = float(np.sqrt(np.mean((vis_obs - true_sig) ** 2)))
+    fused_rmse = float(np.sqrt(np.mean((fused_arr - true_sig) ** 2)))
+    glitch_suppressed = fused_arr[12] < 0.55  # Single-sensor glitch should NOT trigger false reject
+
+    return {
+        "raw_vision_rmse": round(raw_vis_rmse, 4),
+        "kalman_fused_rmse": round(fused_rmse, 4),
+        "vision_audio_corr": round(final_corr, 3),
+        "correlated_fault_hits": correlated_fault_hits,
+        "single_glitch_suppressed": bool(glitch_suppressed),
+        "gate_passed": bool(final_corr >= 0.70 and glitch_suppressed and correlated_fault_hits >= 15),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="VisionGuard Edge Automated Eval Suite")
     parser.add_argument("--quick", action="store_true", help="Run faster eval preset")
@@ -297,14 +337,18 @@ def main() -> int:
     print("[VisionGuard Evals] Pillar 3/4: Running PLC Determinism (<10ms) Eval...")
     plc_eval = run_plc_eval(n_pulses=15 if args.quick else 25)
 
-    print("[VisionGuard Evals] Pillar 4/4: Running Autonomous Drift-Recovery Eval...")
+    print("[VisionGuard Evals] Pillar 4/5: Running Autonomous Drift-Recovery Eval...")
     autonomy_eval = run_autonomy_drift_eval(engine)
+
+    print("[VisionGuard Evals] Pillar 5/5: Running Multimodal Audio + Kalman Fusion Eval...")
+    kalman_eval = run_kalman_fusion_eval()
 
     all_passed = bool(
         vision_eval["gate_passed"]
         and latency_eval["gate_passed"]
         and plc_eval["gate_passed"]
         and autonomy_eval["gate_passed"]
+        and kalman_eval["gate_passed"]
     )
 
     report = {
@@ -315,6 +359,7 @@ def main() -> int:
         "latency_eval": latency_eval,
         "plc_eval": plc_eval,
         "autonomy_eval": autonomy_eval,
+        "kalman_eval": kalman_eval,
     }
 
     settings.EVALS_DIR.mkdir(parents=True, exist_ok=True)
@@ -327,6 +372,7 @@ def main() -> int:
     print(f"  2. Edge Latency      : mean={latency_eval['mean_ms']}ms  p95={latency_eval['p95_ms']}ms  ({latency_eval['fps']} FPS)  [{'PASS' if latency_eval['gate_passed'] else 'FAIL'}]")
     print(f"  3. PLC Determinism   : mean={plc_eval['mean_ms']}ms  max={plc_eval['max_ms']}ms (<10ms SLA)  [{'PASS' if plc_eval['gate_passed'] else 'FAIL'}]")
     print(f"  4. Autonomy Drift    : {autonomy_eval['initial_threshold']} -> {autonomy_eval['adapted_threshold']} (recoveries={autonomy_eval['drift_recoveries']})  [{'PASS' if autonomy_eval['gate_passed'] else 'FAIL'}]")
+    print(f"  5. Kalman Fusion     : r={kalman_eval['vision_audio_corr']:.3f}  glitch_suppressed={kalman_eval['single_glitch_suppressed']}  hits={kalman_eval['correlated_fault_hits']}  [{'PASS' if kalman_eval['gate_passed'] else 'FAIL'}]")
     print(f"  OVERALL VERDICT      : {'ALL GATES PASSED' if all_passed else 'GATE FAILURE'}")
     print(f"  Report Saved         : {out_path}")
     print("=================================================================\n")

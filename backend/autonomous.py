@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 from backend.alerts import AlertDispatcher
+from backend.audio_fusion import AudioGrabber, AudioMetrics, MultimodalKalmanFusion
 from backend.config import Settings
 from backend.database import InspectionDatabase
 from backend.engine import PatchCoreEngine, SecondaryInspector, escalate_to_vlm
@@ -103,6 +104,8 @@ class AutonomousSupervisor:
         db: InspectionDatabase,
         get_thresholds: Callable[[], tuple[float, float]],
         set_threshold: Callable[[float], None],
+        audio_grabber: Optional[AudioGrabber] = None,
+        kalman_fusion: Optional[MultimodalKalmanFusion] = None,
     ) -> None:
         self.settings = settings
         self.grabber = grabber
@@ -113,6 +116,12 @@ class AutonomousSupervisor:
         self.db = db
         self._get_thresholds = get_thresholds
         self._set_threshold = set_threshold
+        self.audio_grabber = audio_grabber
+        self.kalman_fusion = kalman_fusion or MultimodalKalmanFusion(
+            process_noise_q=settings.KALMAN_Q,
+            r_vision=settings.KALMAN_R_VISION,
+            r_audio=settings.KALMAN_R_AUDIO,
+        )
 
         self.enabled: bool = settings.AUTONOMOUS_ENABLED
         self.phase: str = "INITIALIZING"
@@ -345,16 +354,35 @@ class AutonomousSupervisor:
             )
             sec = await asyncio.to_thread(self.secondary.inspect, frame)
 
+            # Multimodal Audio + Linear Kalman Sensor Fusion
+            audio_m = (
+                self.audio_grabber.get_latest_metrics()
+                if self.audio_grabber is not None
+                else AudioMetrics()
+            )
+            kf = self.kalman_fusion.update(
+                result.anomaly_score,
+                audio_m.audio_score,
+                threshold=thresh,
+            )
+            fused_score = float(kf["kalman_score"])
+            fused_defect = fused_score >= thresh or kf["fusion_state"] == "CORRELATED_FAULT"
+            fused_severity = (
+                "CRITICAL"
+                if (fused_score >= crit or kf["fusion_state"] == "CORRELATED_FAULT")
+                else ("WARNING" if fused_defect else "OK")
+            )
+
             plc_ms = 0.0
             plc_triggered = False
-            if result.is_defect:
+            if fused_defect:
                 plc_evt = self.plc.trigger_reject()
                 plc_ms = float(plc_evt["latency_ms"])
                 plc_triggered = True
 
             self.cycles_completed += 1
-            self._scores_win.append(result.anomaly_score)
-            self._defects_win.append(1 if result.is_defect else 0)
+            self._scores_win.append(fused_score)
+            self._defects_win.append(1 if fused_defect else 0)
             self._latency_win.append(result.inference_ms)
             self._evaluate_drift_and_heal()
 
@@ -368,9 +396,9 @@ class AutonomousSupervisor:
             display_img = result.overlay_bgr if result.overlay_bgr is not None else frame
             annotated = _draw_hud(
                 display_img,
-                is_defect=result.is_defect,
-                severity=result.severity,
-                score=result.anomaly_score,
+                is_defect=fused_defect,
+                severity=fused_severity,
+                score=fused_score,
                 fps=self.live_fps,
                 inference_ms=result.inference_ms,
                 plc_ms=plc_ms,
@@ -385,8 +413,8 @@ class AutonomousSupervisor:
 
             inspection_id = self.db.log_inspection(
                 sku=self.engine.active_sku,
-                anomaly_score=result.anomaly_score,
-                is_defect=result.is_defect,
+                anomaly_score=fused_score,
+                is_defect=fused_defect,
                 inference_ms=result.inference_ms,
                 plc_ms=plc_ms,
                 ocr_text=sec.ocr_text,
@@ -396,7 +424,7 @@ class AutonomousSupervisor:
                 secondary_pass=sec.secondary_pass,
             )
 
-            if result.is_defect and (now - self._last_defect_saved_at) >= 1.5:
+            if fused_defect and (now - self._last_defect_saved_at) >= 1.5:
                 self._last_defect_saved_at = now
                 ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
                 fname = f"defect_{_safe_sku(self.engine.active_sku)}_{ts_tag}.jpg"
@@ -404,14 +432,14 @@ class AutonomousSupervisor:
 
                 uncertain = (
                     self.settings.VLM_UNCERTAIN_LOW
-                    <= result.anomaly_score
+                    <= fused_score
                     <= self.settings.VLM_UNCERTAIN_HIGH
                 )
                 defect_id = self.db.log_defect(
                     inspection_id=inspection_id,
                     sku=self.engine.active_sku,
-                    anomaly_score=result.anomaly_score,
-                    severity=result.severity,
+                    anomaly_score=fused_score,
+                    severity=fused_severity,
                     image_filename=fname,
                     bbox=result.bbox,
                     vlm_status="QUEUED" if uncertain else "NOT_REQUIRED",
@@ -420,10 +448,10 @@ class AutonomousSupervisor:
                 asyncio.create_task(
                     self.alerts.dispatch_defect_alert(
                         sku=self.engine.active_sku,
-                        anomaly_score=result.anomaly_score,
-                        severity=result.severity,
+                        anomaly_score=fused_score,
+                        severity=fused_severity,
                         jpeg_bytes=jpg_bytes,
-                        caption_extra=f"PLC Latency: {plc_ms:.2f}ms | Defect #{defect_id}",
+                        caption_extra=f"Kalman:{fused_score:.2f} | Corr:{kf['vision_audio_corr']:.2f} | PLC:{plc_ms:.2f}ms",
                     )
                 )
 
@@ -434,7 +462,7 @@ class AutonomousSupervisor:
                             frame_bgr=frame.copy(),
                             bbox=result.bbox,
                             sku=self.engine.active_sku,
-                            anomaly_score=result.anomaly_score,
+                            anomaly_score=fused_score,
                             defect_id=defect_id,
                             db_update_cb=self.db.update_vlm_result,
                         )
@@ -444,11 +472,12 @@ class AutonomousSupervisor:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "frame_b64": base64.b64encode(jpg_bytes).decode("ascii"),
                 "sku": self.engine.active_sku,
-                "anomaly_score": result.anomaly_score,
+                "anomaly_score": fused_score,
+                "vision_score": result.anomaly_score,
                 "threshold": thresh,
                 "critical_threshold": crit,
-                "is_defect": result.is_defect,
-                "severity": result.severity,
+                "is_defect": fused_defect,
+                "severity": fused_severity,
                 "bbox": result.bbox,
                 "fps": round(self.live_fps, 1),
                 "inference_ms": result.inference_ms,
@@ -456,6 +485,14 @@ class AutonomousSupervisor:
                 "plc_triggered": plc_triggered,
                 "runtime_backend": result.runtime_backend,
                 "calibrated": result.calibrated,
+                "audio": {
+                    "audio_score": audio_m.audio_score,
+                    "rms_db": audio_m.rms_db,
+                    "spectral_centroid_hz": audio_m.spectral_centroid_hz,
+                    "hf_energy_ratio": audio_m.hf_energy_ratio,
+                    "active_mode": audio_m.active_mode,
+                },
+                "kalman": kf,
                 "autonomous": {
                     "enabled": self.enabled,
                     "phase": self.phase,

@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.alerts import AlertDispatcher
+from backend.audio_fusion import AudioGrabber, MultimodalKalmanFusion
 from backend.autonomous import AutonomousSupervisor
 from backend.config import settings
 from backend.database import InspectionDatabase
@@ -297,6 +298,8 @@ class AppState:
     engine: PatchCoreEngine
     secondary: SecondaryInspector
     grabber: FrameGrabber
+    audio_grabber: AudioGrabber
+    kalman_fusion: MultimodalKalmanFusion
     supervisor: AutonomousSupervisor
     anomaly_threshold: float
     critical_threshold: float
@@ -328,6 +331,15 @@ async def lifespan(_app: FastAPI):
         height=settings.FRAME_HEIGHT,
         target_fps=settings.TARGET_FPS,
     )
+    state.audio_grabber = AudioGrabber(
+        source=settings.AUDIO_SOURCE if settings.AUDIO_ENABLED else "synthetic",
+        sample_rate=settings.AUDIO_SAMPLE_RATE,
+    )
+    state.kalman_fusion = MultimodalKalmanFusion(
+        process_noise_q=settings.KALMAN_Q,
+        r_vision=settings.KALMAN_R_VISION,
+        r_audio=settings.KALMAN_R_AUDIO,
+    )
     state.supervisor = AutonomousSupervisor(
         settings=settings,
         grabber=state.grabber,
@@ -338,11 +350,14 @@ async def lifespan(_app: FastAPI):
         db=state.db,
         get_thresholds=lambda: (state.anomaly_threshold, state.critical_threshold),
         set_threshold=lambda val: setattr(state, "anomaly_threshold", val),
+        audio_grabber=state.audio_grabber,
+        kalman_fusion=state.kalman_fusion,
     )
     state.supervisor.start()
     logger.info("VisionGuard Edge started on http://0.0.0.0:8000 (Autonomous=%s)", settings.AUTONOMOUS_ENABLED)
     yield
     await state.supervisor.stop()
+    state.audio_grabber.stop()
     state.grabber.stop()
     state.plc.close()
     await state.alerts.close()
@@ -439,6 +454,8 @@ async def api_status() -> dict[str, Any]:
             "vlm_uncertain_high": settings.VLM_UNCERTAIN_HIGH,
         },
         "camera": state.grabber.status(),
+        "audio": state.audio_grabber.status(),
+        "kalman": state.kalman_fusion.status(),
         "engine": state.engine.status(),
         "plc": state.plc.status(),
         "autonomous": state.supervisor.status(),
@@ -518,6 +535,21 @@ async def api_update_source(payload: SourceUpdate) -> dict[str, Any]:
     state.grabber.set_source(payload.source)
     await asyncio.sleep(0.15)
     return {"updated": True, "camera": state.grabber.status()}
+
+
+@app.post("/api/config/audio")
+async def api_update_audio_source(payload: SourceUpdate) -> dict[str, Any]:
+    state.audio_grabber.set_source(payload.source)
+    await asyncio.sleep(0.15)
+    return {"updated": True, "audio": state.audio_grabber.status()}
+
+
+@app.get("/api/fusion/status")
+async def api_fusion_status() -> dict[str, Any]:
+    return {
+        "audio": state.audio_grabber.status(),
+        "kalman": state.kalman_fusion.status(),
+    }
 
 
 @app.post("/api/plc/test")

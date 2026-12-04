@@ -118,6 +118,29 @@
             <div id="threshMarker" class="absolute top-0 bottom-0 w-0.5 bg-white shadow" style="left: 55%"></div>
           </div>
 
+          <!-- Multimodal Audio + Linear Kalman Sensor Fusion Bar -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+            <div class="bg-slate-900/90 border border-indigo-500/30 rounded-lg px-3 py-2">
+              <div class="text-[10px] uppercase tracking-wider text-indigo-300">Kalman Fused</div>
+              <div id="kfScore" class="text-xs font-bold mono text-white">0.000 <span id="kfVel" class="text-[10px] text-slate-400">(v:0.00)</span></div>
+            </div>
+            <div class="bg-slate-900/90 border border-slate-800 rounded-lg px-3 py-2">
+              <div class="text-[10px] uppercase tracking-wider text-slate-400">Audio Anomaly</div>
+              <div id="audScore" class="text-xs font-bold mono text-sky-300">0.000 <span id="audDb" class="text-[10px] text-slate-400">(-60dB)</span></div>
+            </div>
+            <div class="bg-slate-900/90 border border-slate-800 rounded-lg px-3 py-2">
+              <div class="text-[10px] uppercase tracking-wider text-slate-400">Vision↔Audio Corr (r)</div>
+              <div id="kfCorr" class="text-xs font-bold mono text-emerald-300">0.000</div>
+            </div>
+            <div class="bg-slate-900/90 border border-slate-800 rounded-lg px-3 py-2 flex items-center justify-between">
+              <div>
+                <div class="text-[10px] uppercase tracking-wider text-slate-400">Fusion State</div>
+                <div id="audMode" class="text-[10px] mono text-slate-400">--</div>
+              </div>
+              <span id="kfStateBadge" class="px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-500/20 text-emerald-300 mono">NORMAL</span>
+            </div>
+          </div>
+
           <!-- Secondary Inspection Bar (OCR / Count / Dimensional Tolerance) -->
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2">
             <div class="bg-slate-900/90 border border-slate-800 rounded-lg px-3 py-2 flex items-center justify-between">
@@ -468,6 +491,27 @@
           ? "h-full bg-rose-500 transition-all duration-100"
           : "h-full bg-emerald-500 transition-all duration-100";
         $("threshMarker").style.left = `${Number(msg.threshold) * 100}%`;
+
+        // Multimodal Audio + Kalman Fusion telemetry
+        if (msg.kalman) {
+          const kf = msg.kalman;
+          $("kfScore").innerHTML = `${Number(kf.kalman_score).toFixed(3)} <span class="text-[10px] text-slate-400">(v:${Number(kf.kalman_velocity).toFixed(2)})</span>`;
+          $("kfCorr").textContent = Number(kf.vision_audio_corr).toFixed(3);
+          const stEl = $("kfStateBadge");
+          stEl.textContent = kf.fusion_state;
+          if (kf.fusion_state === "CORRELATED_FAULT") {
+            stEl.className = "px-2 py-0.5 text-[10px] font-bold rounded bg-rose-600 text-white mono";
+          } else if (kf.fusion_state === "VISUAL_ONLY" || kf.fusion_state === "ACOUSTIC_ONLY") {
+            stEl.className = "px-2 py-0.5 text-[10px] font-bold rounded bg-amber-500/30 text-amber-300 mono";
+          } else {
+            stEl.className = "px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-500/20 text-emerald-300 mono";
+          }
+        }
+        if (msg.audio) {
+          const a = msg.audio;
+          $("audScore").innerHTML = `${Number(a.audio_score).toFixed(3)} <span class="text-[10px] text-slate-400">(${Number(a.rms_db).toFixed(0)}dB · ${Math.round(a.spectral_centroid_hz)}Hz)</span>`;
+          $("audMode").textContent = a.active_mode;
+        }
 
         // Secondary inspection bar
         if (msg.secondary) {
