@@ -149,6 +149,47 @@
 
       <!-- Right Side Controls -->
       <aside class="lg:col-span-4 space-y-4">
+        <!-- Autonomous Closed-Loop Supervisor -->
+        <div class="panel rounded-xl p-4 space-y-3 border-emerald-500/30">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xs font-bold uppercase tracking-wider text-emerald-300">Autonomous Supervisor</h2>
+            <span id="autoPhasePill" class="px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 mono">
+              MONITORING
+            </span>
+          </div>
+          <div class="grid grid-cols-3 gap-2 text-center bg-slate-950/70 rounded-lg p-2 border border-slate-800">
+            <div>
+              <div class="text-[10px] text-slate-400 uppercase">Cycles</div>
+              <div id="autoCycles" class="text-xs font-bold mono text-white">0</div>
+            </div>
+            <div>
+              <div class="text-[10px] text-slate-400 uppercase">Drift Idx</div>
+              <div id="autoDrift" class="text-xs font-bold mono text-sky-300">0.000</div>
+            </div>
+            <div>
+              <div class="text-[10px] text-slate-400 uppercase">Self-Heals</div>
+              <div id="autoHeals" class="text-xs font-bold mono text-amber-300">0</div>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              id="btnToggleAuto"
+              class="py-1.5 px-3 rounded-lg font-bold text-xs bg-emerald-600 hover:bg-emerald-500 text-white transition"
+            >
+              Pause Autonomy
+            </button>
+            <button
+              id="btnAutoRecal"
+              class="py-1.5 px-3 rounded-lg font-bold text-xs bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-600 transition"
+            >
+              Auto-Recalibrate
+            </button>
+          </div>
+          <div id="autoEventLog" class="text-[11px] mono text-slate-400 bg-slate-950/70 rounded p-2 border border-slate-800 max-h-20 overflow-y-auto">
+            Autonomous closed-loop active.
+          </div>
+        </div>
+
         <!-- Defect Sensitivity Slider -->
         <div class="panel rounded-xl p-4 space-y-3">
           <div class="flex items-center justify-between">
@@ -288,6 +329,44 @@
       </div>
     </section>
 
+    <!-- Automated Evals & Benchmarks Scorecard -->
+    <section class="panel rounded-xl p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Automated Benchmarks &amp; Evals Scorecard</h2>
+          <p id="evalSubtitle" class="text-[11px] text-slate-400 mono">No eval report yet — click Run Live Evals or run scripts/run_evals.py</p>
+        </div>
+        <button
+          id="btnRunEvals"
+          class="px-3 py-1.5 rounded-lg text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white transition"
+        >
+          Run Live Evals
+        </button>
+      </div>
+      <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Image AUROC</div>
+          <div id="evalAuroc" class="text-2xl font-black mono text-emerald-400 mt-1">--</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Best F1 Score</div>
+          <div id="evalF1" class="text-2xl font-black mono text-sky-400 mt-1">--</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Edge P95 Latency</div>
+          <div id="evalP95" class="text-2xl font-black mono text-amber-400 mt-1">--</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">PLC Max Latency</div>
+          <div id="evalPlc" class="text-2xl font-black mono text-emerald-300 mt-1">--</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Eval Gate Verdict</div>
+          <div id="evalVerdict" class="text-2xl font-black mono text-slate-300 mt-1">--</div>
+        </div>
+      </div>
+    </section>
+
     <!-- Live Defect Gallery -->
     <section class="panel rounded-xl p-4 space-y-3">
       <div class="flex items-center justify-between">
@@ -308,6 +387,7 @@
     let ws = null;
     let currentThreshold = 0.55;
     let calPollTimer = null;
+    let autoEnabled = true;
 
     function setWsState(connected) {
       const badge = $("wsBadge");
@@ -441,8 +521,54 @@
         $("oeeRejected").textContent = oee.rejected.toLocaleString();
         $("oeeInfMs").textContent = `${Number(oee.avg_inference_ms).toFixed(1)} ms`;
         $("oeePlcMs").textContent = `${Number(oee.avg_plc_ms).toFixed(2)} ms`;
+
+        if (data.autonomous) {
+          const a = data.autonomous;
+          autoEnabled = Boolean(a.enabled);
+          $("autoPhasePill").textContent = a.phase;
+          $("autoCycles").textContent = Number(a.cycles_completed || 0).toLocaleString();
+          $("autoDrift").textContent = Number(a.drift_index || 0).toFixed(3);
+          $("autoHeals").textContent = `${a.auto_calibrations || 0} / ${a.drift_recoveries || 0}`;
+          $("btnToggleAuto").textContent = autoEnabled ? "Pause Autonomy" : "Resume Autonomy";
+          if (a.recent_events && a.recent_events.length) {
+            $("autoEventLog").innerHTML = a.recent_events
+              .slice(0, 3)
+              .map((ev) => `<div>[${ev.timestamp.slice(11, 19)}] <span class="text-sky-300">${ev.event_type}</span>: ${ev.message}</div>`)
+              .join("");
+          }
+        }
       } catch (err) {
         console.error("Status poll error:", err);
+      }
+    }
+
+    async function refreshEvals() {
+      try {
+        const res = await fetch("/api/evals/latest");
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.running) {
+          $("btnRunEvals").disabled = true;
+          $("btnRunEvals").textContent = "Running Evals...";
+        } else {
+          $("btnRunEvals").disabled = false;
+          $("btnRunEvals").textContent = "Run Live Evals";
+        }
+        if (data.available && data.report) {
+          const r = data.report;
+          $("evalAuroc").textContent = r.vision_eval ? Number(r.vision_eval.image_auroc).toFixed(4) : "--";
+          $("evalF1").textContent = r.vision_eval ? Number(r.vision_eval.best_f1).toFixed(4) : "--";
+          $("evalP95").textContent = r.latency_eval ? `${Number(r.latency_eval.p95_ms).toFixed(1)} ms` : "--";
+          $("evalPlc").textContent = r.plc_eval ? `${Number(r.plc_eval.max_ms).toFixed(2)} ms` : "--";
+          const passed = Boolean(r.all_gates_passed);
+          $("evalVerdict").textContent = passed ? "PASS" : "FAIL";
+          $("evalVerdict").className = passed
+            ? "text-2xl font-black mono text-emerald-400 mt-1"
+            : "text-2xl font-black mono text-rose-400 mt-1";
+          $("evalSubtitle").textContent = `Runtime: ${r.runtime_backend} · Generated ${String(r.timestamp || "").replace("T", " ").slice(0, 19)} UTC`;
+        }
+      } catch (err) {
+        console.error("Eval poll error:", err);
       }
     }
 
@@ -605,12 +731,35 @@
       refreshStatusAndOee();
     });
 
+    $("btnToggleAuto").addEventListener("click", async () => {
+      await fetch("/api/autonomous/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !autoEnabled }),
+      });
+      refreshStatusAndOee();
+    });
+
+    $("btnAutoRecal").addEventListener("click", async () => {
+      await fetch("/api/autonomous/recalibrate", { method: "POST" });
+      refreshStatusAndOee();
+    });
+
+    $("btnRunEvals").addEventListener("click", async () => {
+      $("btnRunEvals").disabled = true;
+      $("btnRunEvals").textContent = "Running Evals...";
+      await fetch("/api/evals/run", { method: "POST" });
+      setTimeout(refreshEvals, 2500);
+    });
+
     // Boot
     connectStream();
     refreshStatusAndOee();
     refreshDefects();
+    refreshEvals();
     setInterval(refreshStatusAndOee, 2500);
     setInterval(refreshDefects, 3500);
+    setInterval(refreshEvals, 5000);
   </script>
 </body>
 </html>

@@ -20,10 +20,12 @@ data/models/*
 data/defects/*
 data/calibration/*
 data/active_learning/*
+data/evals/*
 !data/models/.gitkeep
 !data/defects/.gitkeep
 !data/calibration/.gitkeep
 !data/active_learning/.gitkeep
+!data/evals/.gitkeep
 
 # OS / IDE
 .DS_Store

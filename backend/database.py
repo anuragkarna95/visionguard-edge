@@ -95,6 +95,24 @@ class InspectionDatabase:
                 ON defects (timestamp DESC);
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autonomous_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    metrics_json TEXT DEFAULT '{}'
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_autonomous_events_ts
+                ON autonomous_events (timestamp DESC);
+                """
+            )
             cur.execute("SELECT shift_started_at FROM shift_meta WHERE id = 1;")
             if cur.fetchone() is None:
                 cur.execute(
@@ -316,6 +334,64 @@ class InspectionDatabase:
                     }
                 )
             return results
+
+    def log_autonomous_event(
+        self,
+        *,
+        event_type: str,
+        severity: str,
+        message: str,
+        metrics: Optional[dict[str, Any]] = None,
+    ) -> int:
+        """Record an autonomous supervisor action (auto-calibration, drift recovery, SLA alert)."""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO autonomous_events (timestamp, event_type, severity, message, metrics_json)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (
+                    _utc_now_iso(),
+                    event_type,
+                    severity,
+                    message,
+                    json.dumps(metrics or {}),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_autonomous_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent autonomous decisions and self-healing actions."""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                SELECT id, timestamp, event_type, severity, message, metrics_json
+                FROM autonomous_events
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (int(limit),),
+            )
+            out: list[dict[str, Any]] = []
+            for r in cur.fetchall():
+                try:
+                    metrics = json.loads(r["metrics_json"] or "{}")
+                except json.JSONDecodeError:
+                    metrics = {}
+                out.append(
+                    {
+                        "id": r["id"],
+                        "timestamp": r["timestamp"],
+                        "event_type": r["event_type"],
+                        "severity": r["severity"],
+                        "message": r["message"],
+                        "metrics": metrics,
+                    }
+                )
+            return out
 
     def close(self) -> None:
         with self._lock:

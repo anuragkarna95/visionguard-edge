@@ -249,15 +249,16 @@ class PatchCoreEngine:
         tmp_path = self.onnx_path.with_suffix(".onnx.tmp")
 
         with torch.no_grad():
-            torch.onnx.export(
-                model,
-                dummy,
-                str(tmp_path),
+            export_kwargs = dict(
                 input_names=["input"],
                 output_names=["patches"],
                 opset_version=17,
                 do_constant_folding=True,
             )
+            try:
+                torch.onnx.export(model, dummy, str(tmp_path), dynamo=False, **export_kwargs)
+            except TypeError:
+                torch.onnx.export(model, dummy, str(tmp_path), **export_kwargs)
         tmp_path.replace(self.onnx_path)
         logger.info("Exported WideResNet50-2 ONNX model successfully (%s)", self.onnx_path)
 

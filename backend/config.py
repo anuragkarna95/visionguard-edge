@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     MODELS_DIR: Path = Field(default=BASE_DIR / "data" / "models")
     DEFECTS_DIR: Path = Field(default=BASE_DIR / "data" / "defects")
     ACTIVE_LEARNING_DIR: Path = Field(default=BASE_DIR / "data" / "active_learning")
+    EVALS_DIR: Path = Field(default=BASE_DIR / "data" / "evals")
     FRONTEND_DIR: Path = Field(default=BASE_DIR / "frontend")
     DB_PATH: Path = Field(default=BASE_DIR / "data" / "visionguard.db")
 
@@ -82,6 +83,15 @@ class Settings(BaseSettings):
     WHATSAPP_AUTH_TOKEN: str = ""
     ALERT_COOLDOWN_SECONDS: float = 15.0
 
+    # Autonomous Closed-Loop Supervision
+    AUTONOMOUS_ENABLED: bool = True
+    AUTO_CALIBRATE_ON_BOOT: bool = True
+    AUTO_CALIBRATE_FRAMES: int = Field(default=24, ge=6, le=60)
+    DRIFT_WINDOW_SIZE: int = Field(default=80, ge=20, le=500)
+    DRIFT_REJECT_CEILING: float = Field(default=0.45, ge=0.15, le=0.90)
+    DRIFT_COOLDOWN_SECONDS: float = 45.0
+    LATENCY_SLA_MS: float = 35.0
+
     def ensure_directories(self) -> None:
         """Create required runtime directories if missing."""
         for path in (
@@ -90,6 +100,7 @@ class Settings(BaseSettings):
             self.MODELS_DIR,
             self.DEFECTS_DIR,
             self.ACTIVE_LEARNING_DIR,
+            self.EVALS_DIR,
         ):
             path.mkdir(parents=True, exist_ok=True)
 

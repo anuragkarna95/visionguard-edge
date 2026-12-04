@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import json
 import logging
 import math
 import re
+import subprocess
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -23,9 +25,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.alerts import AlertDispatcher
+from backend.autonomous import AutonomousSupervisor
 from backend.config import settings
 from backend.database import InspectionDatabase
-from backend.engine import PatchCoreEngine, SecondaryInspector, escalate_to_vlm
+from backend.engine import PatchCoreEngine, SecondaryInspector
 from backend.plc_trigger import PLCController
 
 logging.basicConfig(
@@ -282,6 +285,10 @@ class CalibrateTrainRequest(BaseModel):
     sku: str = Field(default="default_sku", min_length=1, max_length=64)
 
 
+class AutonomousToggleRequest(BaseModel):
+    enabled: bool
+
+
 # --- Runtime App State ---
 class AppState:
     db: InspectionDatabase
@@ -290,9 +297,10 @@ class AppState:
     engine: PatchCoreEngine
     secondary: SecondaryInspector
     grabber: FrameGrabber
+    supervisor: AutonomousSupervisor
     anomaly_threshold: float
     critical_threshold: float
-    last_defect_saved_at: float = 0.0
+    eval_running: bool = False
     calibration_capture_progress: dict[str, Any] = {
         "capturing": False,
         "sku": "default_sku",
@@ -320,8 +328,21 @@ async def lifespan(_app: FastAPI):
         height=settings.FRAME_HEIGHT,
         target_fps=settings.TARGET_FPS,
     )
-    logger.info("VisionGuard Edge started on http://0.0.0.0:8000")
+    state.supervisor = AutonomousSupervisor(
+        settings=settings,
+        grabber=state.grabber,
+        engine=state.engine,
+        secondary=state.secondary,
+        plc=state.plc,
+        alerts=state.alerts,
+        db=state.db,
+        get_thresholds=lambda: (state.anomaly_threshold, state.critical_threshold),
+        set_threshold=lambda val: setattr(state, "anomaly_threshold", val),
+    )
+    state.supervisor.start()
+    logger.info("VisionGuard Edge started on http://0.0.0.0:8000 (Autonomous=%s)", settings.AUTONOMOUS_ENABLED)
     yield
+    await state.supervisor.stop()
     state.grabber.stop()
     state.plc.close()
     await state.alerts.close()
@@ -420,8 +441,62 @@ async def api_status() -> dict[str, Any]:
         "camera": state.grabber.status(),
         "engine": state.engine.status(),
         "plc": state.plc.status(),
+        "autonomous": state.supervisor.status(),
         "oee": state.db.get_shift_oee(hours=8),
     }
+
+
+@app.get("/api/autonomous/status")
+async def api_autonomous_status() -> dict[str, Any]:
+    return state.supervisor.status()
+
+
+@app.post("/api/autonomous/toggle")
+async def api_autonomous_toggle(payload: AutonomousToggleRequest) -> dict[str, Any]:
+    state.supervisor.set_enabled(payload.enabled)
+    return {"ok": True, "autonomous": state.supervisor.status()}
+
+
+@app.post("/api/autonomous/recalibrate")
+async def api_autonomous_recalibrate() -> dict[str, Any]:
+    asyncio.create_task(state.supervisor._run_auto_calibration(reason="manual API trigger"))
+    return {"started": True, "autonomous": state.supervisor.status()}
+
+
+@app.get("/api/evals/latest")
+async def api_evals_latest() -> dict[str, Any]:
+    report_path = settings.EVALS_DIR / "latest_eval_report.json"
+    if not report_path.exists():
+        return {"available": False, "running": state.eval_running, "report": None}
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        return {"available": True, "running": state.eval_running, "report": report}
+    except Exception as exc:
+        return {"available": False, "running": state.eval_running, "error": str(exc)}
+
+
+@app.post("/api/evals/run")
+async def api_evals_run() -> dict[str, Any]:
+    if state.eval_running:
+        return {"started": False, "running": True, "message": "Evaluation suite already running."}
+
+    eval_script = Path(__file__).resolve().parent.parent / "scripts" / "run_evals.py"
+    if not eval_script.exists():
+        raise HTTPException(status_code=404, detail="scripts/run_evals.py not found")
+
+    def _run_subprocess() -> None:
+        state.eval_running = True
+        try:
+            subprocess.run(
+                [sys.executable, str(eval_script), "--quick"],
+                cwd=str(eval_script.parent.parent),
+                check=False,
+            )
+        finally:
+            state.eval_running = False
+
+    threading.Thread(target=_run_subprocess, name="eval-runner", daemon=True).start()
+    return {"started": True, "running": True, "message": "Automated evaluation suite started."}
 
 
 @app.post("/api/config/threshold")
@@ -551,154 +626,17 @@ async def api_defects(limit: int = 24) -> dict[str, Any]:
 
 @app.websocket("/ws/stream")
 async def ws_stream(websocket: WebSocket) -> None:
-    """Real-time annotated video + inspection telemetry WebSocket stream."""
+    """Real-time annotated video + telemetry fan-out from the AutonomousSupervisor loop."""
     await websocket.accept()
-    last_frame_id = -1
-    stream_t0 = time.perf_counter()
-    stream_frames = 0
-    stream_fps = 0.0
-
+    last_seq = -1
     try:
         while True:
-            frame, fid = state.grabber.get_latest_frame()
-            if frame is None or fid == last_frame_id:
-                await asyncio.sleep(0.01)
+            packet, seq = state.supervisor.get_latest_packet()
+            if packet is None or seq == last_seq:
+                await asyncio.sleep(0.015)
                 continue
-            last_frame_id = fid
-
-            # Run PatchCore + Secondary inspection in worker thread to keep event loop snappy
-            result = await asyncio.to_thread(
-                state.engine.inspect_frame,
-                frame,
-                state.anomaly_threshold,
-                state.critical_threshold,
-                True,
-            )
-            sec = await asyncio.to_thread(state.secondary.inspect, frame)
-
-            plc_ms = 0.0
-            plc_triggered = False
-            if result.is_defect:
-                plc_evt = state.plc.trigger_reject()
-                plc_ms = float(plc_evt["latency_ms"])
-                plc_triggered = True
-
-            # Update streaming FPS
-            stream_frames += 1
-            now = time.perf_counter()
-            if now - stream_t0 >= 0.5:
-                stream_fps = stream_frames / (now - stream_t0)
-                stream_frames = 0
-                stream_t0 = now
-
-            display_img = result.overlay_bgr if result.overlay_bgr is not None else frame
-            annotated = _draw_hud(
-                display_img,
-                is_defect=result.is_defect,
-                severity=result.severity,
-                score=result.anomaly_score,
-                fps=stream_fps,
-                inference_ms=result.inference_ms,
-                plc_ms=plc_ms,
-                sku=state.engine.active_sku,
-            )
-
-            ok, jpg_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-            if not ok:
-                continue
-            jpg_bytes = jpg_buf.tobytes()
-
-            # Persist inspection to SQLite (WAL)
-            inspection_id = state.db.log_inspection(
-                sku=state.engine.active_sku,
-                anomaly_score=result.anomaly_score,
-                is_defect=result.is_defect,
-                inference_ms=result.inference_ms,
-                plc_ms=plc_ms,
-                ocr_text=sec.ocr_text,
-                item_count=sec.item_count,
-                width_mm=sec.width_mm,
-                height_mm=sec.height_mm,
-                secondary_pass=sec.secondary_pass,
-            )
-
-            # Save defect snapshot (debounced to max 1 snapshot / 1.5s to avoid disk flood)
-            if result.is_defect and (now - state.last_defect_saved_at) >= 1.5:
-                state.last_defect_saved_at = now
-                ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-                fname = f"defect_{_safe_sku(state.engine.active_sku)}_{ts_tag}.jpg"
-                (settings.DEFECTS_DIR / fname).write_bytes(jpg_bytes)
-
-                uncertain = (
-                    settings.VLM_UNCERTAIN_LOW
-                    <= result.anomaly_score
-                    <= settings.VLM_UNCERTAIN_HIGH
-                )
-                defect_id = state.db.log_defect(
-                    inspection_id=inspection_id,
-                    sku=state.engine.active_sku,
-                    anomaly_score=result.anomaly_score,
-                    severity=result.severity,
-                    image_filename=fname,
-                    bbox=result.bbox,
-                    vlm_status="QUEUED" if uncertain else "NOT_REQUIRED",
-                )
-
-                # Fire-and-forget alert webhook
-                asyncio.create_task(
-                    state.alerts.dispatch_defect_alert(
-                        sku=state.engine.active_sku,
-                        anomaly_score=result.anomaly_score,
-                        severity=result.severity,
-                        jpeg_bytes=jpg_bytes,
-                        caption_extra=f"PLC Latency: {plc_ms:.2f}ms | Defect #{defect_id}",
-                    )
-                )
-
-                # Async VLM escalation for uncertain scores (0.45-0.75)
-                if uncertain:
-                    asyncio.create_task(
-                        escalate_to_vlm(
-                            settings=settings,
-                            frame_bgr=frame.copy(),
-                            bbox=result.bbox,
-                            sku=state.engine.active_sku,
-                            anomaly_score=result.anomaly_score,
-                            defect_id=defect_id,
-                            db_update_cb=state.db.update_vlm_result,
-                        )
-                    )
-
-            payload = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "frame_b64": base64.b64encode(jpg_bytes).decode("ascii"),
-                "sku": state.engine.active_sku,
-                "anomaly_score": result.anomaly_score,
-                "threshold": state.anomaly_threshold,
-                "critical_threshold": state.critical_threshold,
-                "is_defect": result.is_defect,
-                "severity": result.severity,
-                "bbox": result.bbox,
-                "fps": round(stream_fps, 1),
-                "inference_ms": result.inference_ms,
-                "plc_ms": plc_ms,
-                "plc_triggered": plc_triggered,
-                "runtime_backend": result.runtime_backend,
-                "calibrated": result.calibrated,
-                "secondary": {
-                    "ocr_text": sec.ocr_text,
-                    "batch_code": sec.batch_code,
-                    "expiry_date": sec.expiry_date,
-                    "ocr_pass": sec.ocr_pass,
-                    "item_count": sec.item_count,
-                    "count_pass": sec.count_pass,
-                    "width_mm": sec.width_mm,
-                    "height_mm": sec.height_mm,
-                    "dim_pass": sec.dim_pass,
-                    "secondary_pass": sec.secondary_pass,
-                },
-            }
-            await websocket.send_json(payload)
+            last_seq = seq
+            await websocket.send_json(packet)
             await asyncio.sleep(0.005)
     except WebSocketDisconnect:
         logger.info("HMI WebSocket client disconnected")

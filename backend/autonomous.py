@@ -1,0 +1,499 @@
+"""Autonomous Closed-Loop Supervisor for VisionGuard Edge.
+
+Runs 24/7 headless inspection, zero-touch boot auto-calibration, drift detection,
+closed-loop threshold self-healing, PLC actuation, alert dispatch, and VLM escalation
+independently of whether any HMI browser client is connected.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import re
+import time
+from collections import deque
+from datetime import datetime, timezone
+from typing import Any, Callable, Optional
+
+import cv2
+import numpy as np
+
+from backend.alerts import AlertDispatcher
+from backend.config import Settings
+from backend.database import InspectionDatabase
+from backend.engine import PatchCoreEngine, SecondaryInspector, escalate_to_vlm
+from backend.plc_trigger import PLCController
+
+logger = logging.getLogger("visionguard.autonomous")
+
+
+def _safe_sku(sku: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_\-]", "_", sku).strip("_") or "default_sku"
+
+
+def _draw_hud(
+    frame_bgr: np.ndarray,
+    *,
+    is_defect: bool,
+    severity: str,
+    score: float,
+    fps: float,
+    inference_ms: float,
+    plc_ms: float,
+    sku: str,
+    autonomous_mode: str,
+) -> np.ndarray:
+    """Render high-contrast industrial HUD banner directly onto the frame."""
+    annotated = frame_bgr.copy()
+    h, w = annotated.shape[:2]
+
+    overlay = annotated.copy()
+    cv2.rectangle(overlay, (0, 0), (w, 38), (12, 16, 22), -1)
+    cv2.addWeighted(overlay, 0.78, annotated, 0.22, 0, annotated)
+
+    status_color = (
+        (40, 220, 95)
+        if not is_defect
+        else ((0, 0, 255) if severity == "CRITICAL" else (0, 165, 255))
+    )
+    status_label = "PASS" if not is_defect else f"FAIL [{severity}]"
+
+    cv2.rectangle(annotated, (8, 6), (162, 32), status_color, -1)
+    cv2.putText(
+        annotated,
+        status_label,
+        (14, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        (10, 14, 18),
+        2,
+        cv2.LINE_AA,
+    )
+
+    hud_text = (
+        f"AUTO:{autonomous_mode} | {sku} | S:{score:.2f} | "
+        f"{fps:.1f}FPS | {inference_ms:.1f}ms"
+    )
+    cv2.putText(
+        annotated,
+        hud_text,
+        (170, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (230, 238, 248),
+        1,
+        cv2.LINE_AA,
+    )
+    return annotated
+
+
+class AutonomousSupervisor:
+    """Closed-loop autonomous edge controller for VisionGuard Edge."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        grabber: Any,
+        engine: PatchCoreEngine,
+        secondary: SecondaryInspector,
+        plc: PLCController,
+        alerts: AlertDispatcher,
+        db: InspectionDatabase,
+        get_thresholds: Callable[[], tuple[float, float]],
+        set_threshold: Callable[[float], None],
+    ) -> None:
+        self.settings = settings
+        self.grabber = grabber
+        self.engine = engine
+        self.secondary = secondary
+        self.plc = plc
+        self.alerts = alerts
+        self.db = db
+        self._get_thresholds = get_thresholds
+        self._set_threshold = set_threshold
+
+        self.enabled: bool = settings.AUTONOMOUS_ENABLED
+        self.phase: str = "INITIALIZING"
+        self.cycles_completed: int = 0
+        self.auto_calibrations: int = 0
+        self.drift_recoveries: int = 0
+        self.drift_index: float = 0.0
+        self.sla_breaches: int = 0
+        self.live_fps: float = 0.0
+
+        self._scores_win: deque[float] = deque(maxlen=settings.DRIFT_WINDOW_SIZE)
+        self._defects_win: deque[int] = deque(maxlen=settings.DRIFT_WINDOW_SIZE)
+        self._latency_win: deque[float] = deque(maxlen=settings.DRIFT_WINDOW_SIZE)
+
+        self._last_defect_saved_at: float = 0.0
+        self._last_drift_action_at: float = 0.0
+        self._last_sla_warn_at: float = 0.0
+        self._boot_cal_attempted: bool = False
+
+        self._latest_packet: Optional[dict[str, Any]] = None
+        self._latest_seq: int = 0
+        self._task: Optional[asyncio.Task[None]] = None
+        self._stop_event = asyncio.Event()
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._stop_event.clear()
+            self._task = asyncio.create_task(self._loop(), name="autonomous-supervisor")
+            logger.info("AutonomousSupervisor started (enabled=%s)", self.enabled)
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = bool(enabled)
+        self.phase = "MONITORING" if self.enabled else "PAUSED"
+        self.db.log_autonomous_event(
+            event_type="MODE_CHANGE",
+            severity="INFO",
+            message=f"Autonomous mode {'ENABLED' if self.enabled else 'PAUSED'} by operator.",
+            metrics={"enabled": self.enabled},
+        )
+
+    def get_latest_packet(self) -> tuple[Optional[dict[str, Any]], int]:
+        return self._latest_packet, self._latest_seq
+
+    async def _run_auto_calibration(self, reason: str) -> None:
+        """Harvest clean golden frames from the live line and calibrate PatchCore automatically."""
+        sku = self.engine.active_sku
+        self.phase = "AUTO_CALIBRATING"
+        self.db.log_autonomous_event(
+            event_type="AUTO_CALIBRATION_START",
+            severity="INFO",
+            message=f"Autonomous calibration started for SKU '{sku}' ({reason}).",
+            metrics={"sku": sku, "target_frames": self.settings.AUTO_CALIBRATE_FRAMES},
+        )
+
+        # Wait up to 90s for WideResNet50-2 ONNX/OpenVINO backbone to finish initializing
+        await asyncio.to_thread(self.engine.ensure_backbone_ready, 90.0)
+
+        # Harvest candidate frames and reject outlier frames (e.g., transient defects during capture)
+        sample_target = self.settings.AUTO_CALIBRATE_FRAMES
+        candidate_count = int(sample_target * 1.4)
+        candidates: list[np.ndarray] = []
+        last_fid = -1
+        deadline = time.perf_counter() + 15.0
+
+        while len(candidates) < candidate_count and time.perf_counter() < deadline:
+            if self._stop_event.is_set():
+                return
+            frame, fid = self.grabber.get_latest_frame()
+            if frame is not None and fid != last_fid:
+                last_fid = fid
+                candidates.append(frame)
+            await asyncio.sleep(0.05)
+
+        if len(candidates) < 6:
+            self.phase = "MONITORING"
+            self.db.log_autonomous_event(
+                event_type="AUTO_CALIBRATION_SKIPPED",
+                severity="WARNING",
+                message="Insufficient live frames for autonomous calibration.",
+                metrics={"captured": len(candidates)},
+            )
+            return
+
+        # Select the cleanest `sample_target` frames closest to the median image (filters out periodic defects)
+        small = np.stack([cv2.resize(f, (64, 48)) for f in candidates], axis=0).astype(np.float32)
+        median_img = np.median(small, axis=0)
+        diffs = np.mean(np.abs(small - median_img), axis=(1, 2, 3))
+        keep_idx = np.argsort(diffs)[:sample_target]
+
+        auto_dir = self.settings.CALIBRATION_DIR / f"{_safe_sku(sku)}_auto"
+        auto_dir.mkdir(parents=True, exist_ok=True)
+        for old in auto_dir.glob("*.jpg"):
+            old.unlink(missing_ok=True)
+        for i, idx in enumerate(keep_idx):
+            cv2.imwrite(
+                str(auto_dir / f"auto_golden_{i + 1:03d}.jpg"),
+                candidates[int(idx)],
+                [int(cv2.IMWRITE_JPEG_QUALITY), 95],
+            )
+
+        try:
+            meta = await asyncio.to_thread(self.engine.calibrate_line, sku, auto_dir)
+            self.auto_calibrations += 1
+            self._scores_win.clear()
+            self._defects_win.clear()
+            self.db.log_autonomous_event(
+                event_type="AUTO_CALIBRATION_COMPLETE",
+                severity="INFO",
+                message=(
+                    f"Auto-calibrated SKU '{sku}' on {meta['num_images']} clean frames "
+                    f"in {meta['elapsed_seconds']}s ({meta['runtime_backend']})."
+                ),
+                metrics=meta,
+            )
+        except Exception as exc:
+            logger.warning("Autonomous calibration failed: %s", exc)
+            self.db.log_autonomous_event(
+                event_type="AUTO_CALIBRATION_ERROR",
+                severity="WARNING",
+                message=f"Auto-calibration error: {exc}",
+            )
+        finally:
+            self.phase = "MONITORING"
+
+    def _evaluate_drift_and_heal(self) -> None:
+        """Closed-loop drift detector & threshold self-healer."""
+        if len(self._scores_win) < max(20, self.settings.DRIFT_WINDOW_SIZE // 2):
+            self.drift_index = 0.0
+            return
+
+        scores = np.array(self._scores_win, dtype=np.float32)
+        defects = np.array(self._defects_win, dtype=np.float32)
+        reject_rate = float(np.mean(defects))
+        p50_score = float(np.median(scores))
+        p95_lat = float(np.percentile(self._latency_win, 95)) if self._latency_win else 0.0
+
+        # Drift index in [0.0, 1.0]: combines reject-rate excess and median baseline shift
+        self.drift_index = round(
+            float(np.clip(0.6 * reject_rate + 0.4 * max(0.0, p50_score - 0.20) * 2.0, 0.0, 1.0)),
+            3,
+        )
+
+        now = time.perf_counter()
+        if p95_lat > self.settings.LATENCY_SLA_MS and (now - self._last_sla_warn_at) > 60.0:
+            self._last_sla_warn_at = now
+            self.sla_breaches += 1
+            self.db.log_autonomous_event(
+                event_type="SLA_WARNING",
+                severity="WARNING",
+                message=f"P95 inference latency {p95_lat:.1f}ms exceeded SLA {self.settings.LATENCY_SLA_MS:.1f}ms.",
+                metrics={"p95_latency_ms": round(p95_lat, 2), "sla_ms": self.settings.LATENCY_SLA_MS},
+            )
+
+        if (
+            reject_rate > self.settings.DRIFT_REJECT_CEILING
+            and (now - self._last_drift_action_at) >= self.settings.DRIFT_COOLDOWN_SECONDS
+        ):
+            self._last_drift_action_at = now
+            cur_thresh, _ = self._get_thresholds()
+            # Damped self-healing step toward normal p75 + margin, bounded in [0.35, 0.85]
+            p75 = float(np.percentile(scores, 75))
+            new_thresh = round(float(np.clip(max(cur_thresh + 0.05, p75 + 0.12), 0.35, 0.85)), 3)
+            if abs(new_thresh - cur_thresh) >= 0.01:
+                self._set_threshold(new_thresh)
+                self.drift_recoveries += 1
+                self.phase = "DRIFT_RECOVERY"
+                self.db.log_autonomous_event(
+                    event_type="DRIFT_SELF_HEAL",
+                    severity="WARNING",
+                    message=(
+                        f"High reject rate ({reject_rate*100:.1f}%) detected; "
+                        f"auto-adjusted threshold {cur_thresh:.2f} -> {new_thresh:.2f}."
+                    ),
+                    metrics={
+                        "reject_rate": round(reject_rate, 3),
+                        "p50_score": round(p50_score, 3),
+                        "old_threshold": cur_thresh,
+                        "new_threshold": new_thresh,
+                    },
+                )
+                self._defects_win.clear()
+                self.phase = "MONITORING"
+
+    async def _loop(self) -> None:
+        last_fid = -1
+        fps_t0 = time.perf_counter()
+        fps_frames = 0
+        self.phase = "MONITORING"
+
+        while not self._stop_event.is_set():
+            if not self.enabled:
+                self.phase = "PAUSED"
+                await asyncio.sleep(0.15)
+                continue
+
+            # One-time autonomous calibration on boot once backbone is ready
+            if (
+                self.settings.AUTO_CALIBRATE_ON_BOOT
+                and not self._boot_cal_attempted
+                and not self.engine.status()["calibrated"]
+                and self.engine.status()["backbone_ready"]
+            ):
+                self._boot_cal_attempted = True
+                await self._run_auto_calibration(reason="zero-touch boot calibration")
+                continue
+
+            frame, fid = self.grabber.get_latest_frame()
+            if frame is None or fid == last_fid:
+                await asyncio.sleep(0.01)
+                continue
+            last_fid = fid
+
+            thresh, crit = self._get_thresholds()
+            result = await asyncio.to_thread(
+                self.engine.inspect_frame,
+                frame,
+                thresh,
+                crit,
+                True,
+            )
+            sec = await asyncio.to_thread(self.secondary.inspect, frame)
+
+            plc_ms = 0.0
+            plc_triggered = False
+            if result.is_defect:
+                plc_evt = self.plc.trigger_reject()
+                plc_ms = float(plc_evt["latency_ms"])
+                plc_triggered = True
+
+            self.cycles_completed += 1
+            self._scores_win.append(result.anomaly_score)
+            self._defects_win.append(1 if result.is_defect else 0)
+            self._latency_win.append(result.inference_ms)
+            self._evaluate_drift_and_heal()
+
+            fps_frames += 1
+            now = time.perf_counter()
+            if now - fps_t0 >= 0.5:
+                self.live_fps = fps_frames / (now - fps_t0)
+                fps_frames = 0
+                fps_t0 = now
+
+            display_img = result.overlay_bgr if result.overlay_bgr is not None else frame
+            annotated = _draw_hud(
+                display_img,
+                is_defect=result.is_defect,
+                severity=result.severity,
+                score=result.anomaly_score,
+                fps=self.live_fps,
+                inference_ms=result.inference_ms,
+                plc_ms=plc_ms,
+                sku=self.engine.active_sku,
+                autonomous_mode=self.phase,
+            )
+
+            ok, jpg_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if not ok:
+                continue
+            jpg_bytes = jpg_buf.tobytes()
+
+            inspection_id = self.db.log_inspection(
+                sku=self.engine.active_sku,
+                anomaly_score=result.anomaly_score,
+                is_defect=result.is_defect,
+                inference_ms=result.inference_ms,
+                plc_ms=plc_ms,
+                ocr_text=sec.ocr_text,
+                item_count=sec.item_count,
+                width_mm=sec.width_mm,
+                height_mm=sec.height_mm,
+                secondary_pass=sec.secondary_pass,
+            )
+
+            if result.is_defect and (now - self._last_defect_saved_at) >= 1.5:
+                self._last_defect_saved_at = now
+                ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+                fname = f"defect_{_safe_sku(self.engine.active_sku)}_{ts_tag}.jpg"
+                (self.settings.DEFECTS_DIR / fname).write_bytes(jpg_bytes)
+
+                uncertain = (
+                    self.settings.VLM_UNCERTAIN_LOW
+                    <= result.anomaly_score
+                    <= self.settings.VLM_UNCERTAIN_HIGH
+                )
+                defect_id = self.db.log_defect(
+                    inspection_id=inspection_id,
+                    sku=self.engine.active_sku,
+                    anomaly_score=result.anomaly_score,
+                    severity=result.severity,
+                    image_filename=fname,
+                    bbox=result.bbox,
+                    vlm_status="QUEUED" if uncertain else "NOT_REQUIRED",
+                )
+
+                asyncio.create_task(
+                    self.alerts.dispatch_defect_alert(
+                        sku=self.engine.active_sku,
+                        anomaly_score=result.anomaly_score,
+                        severity=result.severity,
+                        jpeg_bytes=jpg_bytes,
+                        caption_extra=f"PLC Latency: {plc_ms:.2f}ms | Defect #{defect_id}",
+                    )
+                )
+
+                if uncertain:
+                    asyncio.create_task(
+                        escalate_to_vlm(
+                            settings=self.settings,
+                            frame_bgr=frame.copy(),
+                            bbox=result.bbox,
+                            sku=self.engine.active_sku,
+                            anomaly_score=result.anomaly_score,
+                            defect_id=defect_id,
+                            db_update_cb=self.db.update_vlm_result,
+                        )
+                    )
+
+            self._latest_packet = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "frame_b64": base64.b64encode(jpg_bytes).decode("ascii"),
+                "sku": self.engine.active_sku,
+                "anomaly_score": result.anomaly_score,
+                "threshold": thresh,
+                "critical_threshold": crit,
+                "is_defect": result.is_defect,
+                "severity": result.severity,
+                "bbox": result.bbox,
+                "fps": round(self.live_fps, 1),
+                "inference_ms": result.inference_ms,
+                "plc_ms": plc_ms,
+                "plc_triggered": plc_triggered,
+                "runtime_backend": result.runtime_backend,
+                "calibrated": result.calibrated,
+                "autonomous": {
+                    "enabled": self.enabled,
+                    "phase": self.phase,
+                    "drift_index": self.drift_index,
+                    "cycles_completed": self.cycles_completed,
+                },
+                "secondary": {
+                    "ocr_text": sec.ocr_text,
+                    "batch_code": sec.batch_code,
+                    "expiry_date": sec.expiry_date,
+                    "ocr_pass": sec.ocr_pass,
+                    "item_count": sec.item_count,
+                    "count_pass": sec.count_pass,
+                    "width_mm": sec.width_mm,
+                    "height_mm": sec.height_mm,
+                    "dim_pass": sec.dim_pass,
+                    "secondary_pass": sec.secondary_pass,
+                },
+            }
+            self._latest_seq += 1
+            await asyncio.sleep(0.005)
+
+    def status(self) -> dict[str, Any]:
+        p50_lat = round(float(np.percentile(self._latency_win, 50)), 2) if self._latency_win else 0.0
+        p95_lat = round(float(np.percentile(self._latency_win, 95)), 2) if self._latency_win else 0.0
+        reject_rate = round(float(np.mean(self._defects_win)) * 100.0, 2) if self._defects_win else 0.0
+        return {
+            "enabled": self.enabled,
+            "phase": self.phase,
+            "cycles_completed": self.cycles_completed,
+            "live_fps": round(self.live_fps, 1),
+            "drift_index": self.drift_index,
+            "rolling_reject_pct": reject_rate,
+            "p50_latency_ms": p50_lat,
+            "p95_latency_ms": p95_lat,
+            "latency_sla_ms": self.settings.LATENCY_SLA_MS,
+            "sla_breaches": self.sla_breaches,
+            "auto_calibrations": self.auto_calibrations,
+            "drift_recoveries": self.drift_recoveries,
+            "recent_events": self.db.get_autonomous_events(limit=8),
+        }
