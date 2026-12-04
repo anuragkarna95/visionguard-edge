@@ -27,10 +27,16 @@ from pydantic import BaseModel, Field
 from backend.alerts import AlertDispatcher
 from backend.audio_fusion import AudioGrabber, MultimodalKalmanFusion
 from backend.autonomous import AutonomousSupervisor
+from backend.causal_conformal import (
+    AdaptiveConformalCalibrator,
+    CostOptimalController,
+    TransportLagCausalEngine,
+)
 from backend.config import settings
 from backend.database import InspectionDatabase
 from backend.engine import PatchCoreEngine, SecondaryInspector
 from backend.plc_trigger import PLCController
+from backend.rsi_engine import RSIEvolutionManager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -300,6 +306,10 @@ class AppState:
     grabber: FrameGrabber
     audio_grabber: AudioGrabber
     kalman_fusion: MultimodalKalmanFusion
+    causal_engine: TransportLagCausalEngine
+    conformal: AdaptiveConformalCalibrator
+    cost_controller: CostOptimalController
+    rsi_manager: RSIEvolutionManager
     supervisor: AutonomousSupervisor
     anomaly_threshold: float
     critical_threshold: float
@@ -340,6 +350,10 @@ async def lifespan(_app: FastAPI):
         r_vision=settings.KALMAN_R_VISION,
         r_audio=settings.KALMAN_R_AUDIO,
     )
+    state.causal_engine = TransportLagCausalEngine()
+    state.conformal = AdaptiveConformalCalibrator()
+    state.cost_controller = CostOptimalController()
+    state.rsi_manager = RSIEvolutionManager(db_log_cb=state.db.log_rsi_generation)
     state.supervisor = AutonomousSupervisor(
         settings=settings,
         grabber=state.grabber,
@@ -352,6 +366,10 @@ async def lifespan(_app: FastAPI):
         set_threshold=lambda val: setattr(state, "anomaly_threshold", val),
         audio_grabber=state.audio_grabber,
         kalman_fusion=state.kalman_fusion,
+        causal_engine=state.causal_engine,
+        conformal=state.conformal,
+        cost_controller=state.cost_controller,
+        rsi_manager=state.rsi_manager,
     )
     state.supervisor.start()
     logger.info("VisionGuard Edge started on http://0.0.0.0:8000 (Autonomous=%s)", settings.AUTONOMOUS_ENABLED)
@@ -456,6 +474,9 @@ async def api_status() -> dict[str, Any]:
         "camera": state.grabber.status(),
         "audio": state.audio_grabber.status(),
         "kalman": state.kalman_fusion.status(),
+        "causal": state.causal_engine.status(),
+        "economics": state.cost_controller.status(),
+        "rsi": state.rsi_manager.status(),
         "engine": state.engine.status(),
         "plc": state.plc.status(),
         "autonomous": state.supervisor.status(),
@@ -550,6 +571,34 @@ async def api_fusion_status() -> dict[str, Any]:
         "audio": state.audio_grabber.status(),
         "kalman": state.kalman_fusion.status(),
     }
+
+
+@app.get("/api/causal/status")
+async def api_causal_status() -> dict[str, Any]:
+    return {
+        "causal": state.causal_engine.status(),
+        "economics": state.cost_controller.status(),
+    }
+
+
+@app.get("/api/rsi/status")
+async def api_rsi_status() -> dict[str, Any]:
+    return {
+        "rsi": state.rsi_manager.status(),
+        "db_generations": state.db.get_rsi_generations(limit=10),
+    }
+
+
+@app.post("/api/rsi/evolve")
+async def api_rsi_evolve() -> dict[str, Any]:
+    record = await asyncio.to_thread(state.rsi_manager.evolve_generation)
+    return {"ok": True, "generation_result": record, "rsi": state.rsi_manager.status()}
+
+
+@app.post("/api/rsi/rollback")
+async def api_rsi_rollback() -> dict[str, Any]:
+    res = state.rsi_manager.rollback()
+    return {"ok": res["rolled_back"], "rollback": res, "rsi": state.rsi_manager.status()}
 
 
 @app.post("/api/plc/test")

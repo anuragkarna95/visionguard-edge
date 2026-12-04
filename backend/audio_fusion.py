@@ -29,6 +29,9 @@ class AudioMetrics:
     rms_db: float = -60.0
     spectral_centroid_hz: float = 0.0
     hf_energy_ratio: float = 0.0
+    band_low: float = 0.0
+    band_mid: float = 0.0
+    band_high: float = 0.0
     zcr: float = 0.0
     peak_amp: float = 0.0
     active_mode: str = "SYNTHETIC_ACOUSTIC"
@@ -113,7 +116,12 @@ class AudioGrabber:
         mag_sum = float(np.sum(mag))
         centroid_hz = float(np.sum(freqs * mag) / mag_sum)
         hf_mask = freqs >= 2500.0
+        low_mask = freqs < 500.0
+        mid_mask = (freqs >= 500.0) & (freqs < 2500.0)
         hf_ratio = float(np.sum(mag[hf_mask]) / mag_sum)
+        band_low = float(np.sum(mag[low_mask]) / mag_sum)
+        band_mid = float(np.sum(mag[mid_mask]) / mag_sum)
+        band_high = hf_ratio
 
         feat_vec = np.array([rms_db, centroid_hz, hf_ratio, zcr], dtype=np.float32)
 
@@ -139,6 +147,9 @@ class AudioGrabber:
             rms_db=round(rms_db, 1),
             spectral_centroid_hz=round(centroid_hz, 1),
             hf_energy_ratio=round(hf_ratio, 3),
+            band_low=round(band_low, 4),
+            band_mid=round(band_mid, 4),
+            band_high=round(band_high, 4),
             zcr=round(zcr, 4),
             peak_amp=round(peak_amp, 4),
             active_mode=self._active_mode,

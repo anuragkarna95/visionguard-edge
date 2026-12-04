@@ -21,10 +21,16 @@ import numpy as np
 
 from backend.alerts import AlertDispatcher
 from backend.audio_fusion import AudioGrabber, AudioMetrics, MultimodalKalmanFusion
+from backend.causal_conformal import (
+    AdaptiveConformalCalibrator,
+    CostOptimalController,
+    TransportLagCausalEngine,
+)
 from backend.config import Settings
 from backend.database import InspectionDatabase
 from backend.engine import PatchCoreEngine, SecondaryInspector, escalate_to_vlm
 from backend.plc_trigger import PLCController
+from backend.rsi_engine import RSIEvolutionManager
 
 logger = logging.getLogger("visionguard.autonomous")
 
@@ -106,6 +112,10 @@ class AutonomousSupervisor:
         set_threshold: Callable[[float], None],
         audio_grabber: Optional[AudioGrabber] = None,
         kalman_fusion: Optional[MultimodalKalmanFusion] = None,
+        causal_engine: Optional[TransportLagCausalEngine] = None,
+        conformal: Optional[AdaptiveConformalCalibrator] = None,
+        cost_controller: Optional[CostOptimalController] = None,
+        rsi_manager: Optional[RSIEvolutionManager] = None,
     ) -> None:
         self.settings = settings
         self.grabber = grabber
@@ -122,6 +132,10 @@ class AutonomousSupervisor:
             r_vision=settings.KALMAN_R_VISION,
             r_audio=settings.KALMAN_R_AUDIO,
         )
+        self.causal_engine = causal_engine or TransportLagCausalEngine()
+        self.conformal = conformal or AdaptiveConformalCalibrator()
+        self.cost_controller = cost_controller or CostOptimalController()
+        self.rsi_manager = rsi_manager or RSIEvolutionManager(db_log_cb=db.log_rsi_generation)
 
         self.enabled: bool = settings.AUTONOMOUS_ENABLED
         self.phase: str = "INITIALIZING"
@@ -366,7 +380,36 @@ class AutonomousSupervisor:
                 threshold=thresh,
             )
             fused_score = float(kf["kalman_score"])
+
+            # Self-Discovering Causal Lag + Adaptive Conformal + Neural RSI + Cost/RUL
+            causal_out = self.causal_engine.update(
+                result.anomaly_score,
+                {"low": audio_m.band_low, "mid": audio_m.band_mid, "high": audio_m.band_high},
+            )
+            conf_out = self.conformal.update(fused_score)
+            lag_b = causal_out["lagged_audio_bands"]
+            rsi_features = [
+                result.anomaly_score,
+                float(lag_b["low"]),
+                float(lag_b["mid"]),
+                float(lag_b["high"]),
+                fused_score,
+                float(kf["kalman_velocity"]),
+                float(conf_out["conformal_p_value"]),
+            ]
+            rsi_prob = self.rsi_manager.predict_proba(rsi_features)
+            econ_out = self.cost_controller.evaluate(
+                rsi_prob,
+                float(kf["kalman_velocity"]),
+                float(audio_m.hf_energy_ratio),
+            )
+
             fused_defect = fused_score >= thresh or kf["fusion_state"] == "CORRELATED_FAULT"
+            # Feed clear normal / defect observations into RSI experience buffer
+            if fused_score <= 0.25:
+                self.rsi_manager.add_experience(rsi_features, 0)
+            elif fused_score >= max(thresh + 0.12, 0.72) or kf["fusion_state"] == "CORRELATED_FAULT":
+                self.rsi_manager.add_experience(rsi_features, 1)
             fused_severity = (
                 "CRITICAL"
                 if (fused_score >= crit or kf["fusion_state"] == "CORRELATED_FAULT")
@@ -493,6 +536,21 @@ class AutonomousSupervisor:
                     "active_mode": audio_m.active_mode,
                 },
                 "kalman": kf,
+                "causal": {
+                    "best_lag_seconds": causal_out["best_lag_seconds"],
+                    "causal_band": causal_out["causal_band"],
+                    "peak_corr": causal_out["peak_corr"],
+                    "granger_f_stat": causal_out["granger_f_stat"],
+                    "causal_confidence": causal_out["causal_confidence"],
+                },
+                "conformal": conf_out,
+                "economics": econ_out,
+                "rsi": {
+                    "active_version": self.rsi_manager.champion_version,
+                    "generation": self.rsi_manager.generation,
+                    "p_defect": round(rsi_prob, 4),
+                    "experience_samples": self.rsi_manager.status()["experience_samples"],
+                },
                 "autonomous": {
                     "enabled": self.enabled,
                     "phase": self.phase,

@@ -352,6 +352,51 @@
       </div>
     </section>
 
+    <!-- Causal Attribution · Conformal SLA · Eval-Gated Neural RSI -->
+    <section class="panel rounded-xl p-4 space-y-3 border-sky-500/30">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-xs font-bold uppercase tracking-wider text-sky-300">Self-Discovering Causal QC · Conformal SLA · Neural RSI</h2>
+          <p id="rsiSubtitle" class="text-[11px] text-slate-400 mono">Active Champion: v0_baseline · Experience Buffer: 0 samples</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="btnRsiEvolve" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white transition">
+            Evolve RSI Gen
+          </button>
+          <button id="btnRsiRollback" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 transition">
+            Rollback
+          </button>
+        </div>
+      </div>
+      <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Upstream Causal Lag</div>
+          <div id="causalLag" class="text-xl font-black mono text-sky-400 mt-1">0.00s</div>
+          <div id="causalBand" class="text-[10px] mono text-slate-400">band: -- · F=0.0</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Conformal FPR SLA</div>
+          <div id="confFpr" class="text-xl font-black mono text-emerald-400 mt-1">0.0%</div>
+          <div id="confThresh" class="text-[10px] mono text-slate-400">q-thresh: 0.55</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Remaining Useful Life</div>
+          <div id="econRul" class="text-xl font-black mono text-amber-300 mt-1">120.0 hr</div>
+          <div id="econMaint" class="text-[10px] mono text-slate-400">HEALTHY</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Value Saved / Hr</div>
+          <div id="econSaved" class="text-xl font-black mono text-emerald-300 mt-1">$0/hr</div>
+          <div id="rsiProb" class="text-[10px] mono text-slate-400">RSI P(def): 0.00</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Neural RSI Champion</div>
+          <div id="rsiVer" class="text-lg font-black mono text-indigo-300 mt-1 truncate">v0_baseline</div>
+          <div id="rsiGen" class="text-[10px] mono text-slate-400">Gen 0</div>
+        </div>
+      </div>
+    </section>
+
     <!-- Automated Evals & Benchmarks Scorecard -->
     <section class="panel rounded-xl p-4 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -511,6 +556,25 @@
           const a = msg.audio;
           $("audScore").innerHTML = `${Number(a.audio_score).toFixed(3)} <span class="text-[10px] text-slate-400">(${Number(a.rms_db).toFixed(0)}dB · ${Math.round(a.spectral_centroid_hz)}Hz)</span>`;
           $("audMode").textContent = a.active_mode;
+        }
+        if (msg.causal) {
+          $("causalLag").textContent = `${Number(msg.causal.best_lag_seconds).toFixed(2)}s`;
+          $("causalBand").textContent = `band: ${msg.causal.causal_band} · F=${Number(msg.causal.granger_f_stat).toFixed(1)}`;
+        }
+        if (msg.conformal) {
+          $("confFpr").textContent = `${(Number(msg.conformal.empirical_fpr) * 100).toFixed(1)}%`;
+          $("confThresh").textContent = `q-thresh: ${Number(msg.conformal.conformal_threshold).toFixed(2)}`;
+        }
+        if (msg.economics) {
+          $("econRul").textContent = `${Number(msg.economics.rul_hours).toFixed(1)} hr`;
+          $("econMaint").textContent = msg.economics.maintenance_action;
+          $("econSaved").textContent = `$${Number(msg.economics.dollars_saved_per_hr).toLocaleString()}/hr`;
+        }
+        if (msg.rsi) {
+          $("rsiVer").textContent = msg.rsi.active_version;
+          $("rsiGen").textContent = `Gen ${msg.rsi.generation}`;
+          $("rsiProb").textContent = `RSI P(def): ${Number(msg.rsi.p_defect).toFixed(3)}`;
+          $("rsiSubtitle").textContent = `Active Champion: ${msg.rsi.active_version} · Experience Buffer: ${msg.rsi.experience_samples} samples`;
         }
 
         // Secondary inspection bar
@@ -794,6 +858,26 @@
       $("btnRunEvals").textContent = "Running Evals...";
       await fetch("/api/evals/run", { method: "POST" });
       setTimeout(refreshEvals, 2500);
+    });
+
+    $("btnRsiEvolve").addEventListener("click", async () => {
+      $("btnRsiEvolve").disabled = true;
+      $("btnRsiEvolve").textContent = "Evolving...";
+      try {
+        const res = await fetch("/api/rsi/evolve", { method: "POST" });
+        const data = await res.json();
+        const r = data.generation_result || {};
+        $("rsiSubtitle").textContent = `Gen ${r.generation || 0}: ${r.decision || "DONE"} · Active: ${data.rsi?.active_version || "v0"}`;
+      } finally {
+        $("btnRsiEvolve").disabled = false;
+        $("btnRsiEvolve").textContent = "Evolve RSI Gen";
+      }
+    });
+
+    $("btnRsiRollback").addEventListener("click", async () => {
+      const res = await fetch("/api/rsi/rollback", { method: "POST" });
+      const data = await res.json();
+      $("rsiSubtitle").textContent = data.rollback?.message || "Rollback checked.";
     });
 
     // Boot

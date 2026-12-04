@@ -32,10 +32,16 @@ if str(ROOT_DIR) not in sys.path:
 from backend.alerts import AlertDispatcher
 from backend.audio_fusion import MultimodalKalmanFusion
 from backend.autonomous import AutonomousSupervisor
+from backend.causal_conformal import (
+    AdaptiveConformalCalibrator,
+    CostOptimalController,
+    TransportLagCausalEngine,
+)
 from backend.config import Settings, settings
 from backend.database import InspectionDatabase
 from backend.engine import PatchCoreEngine, SecondaryInspector
 from backend.plc_trigger import PLCController
+from backend.rsi_engine import RSIEvolutionManager
 
 
 def _render_industrial_part(
@@ -318,6 +324,126 @@ def run_kalman_fusion_eval() -> dict[str, Any]:
     }
 
 
+def run_causal_conformal_eval() -> dict[str, Any]:
+    """Pillar 6: Prove online discovery of 1.5s upstream lag (30 steps @ 50ms) + Conformal FPR SLA."""
+    rng = np.random.default_rng(101)
+    true_lag_steps = 30  # 30 * 0.05s = 1.50s conveyor travel time
+    n = 220
+
+    # Upstream high-frequency bearing chatter bursts at t = 40..60 and t = 120..145
+    high_band = np.clip(0.08 + rng.normal(0.0, 0.02, size=n), 0.01, 1.0)
+    high_band[40:60] = np.clip(0.78 + rng.normal(0.0, 0.04, size=20), 0.0, 1.0)
+    high_band[120:145] = np.clip(0.84 + rng.normal(0.0, 0.04, size=25), 0.0, 1.0)
+    low_band = np.clip(0.30 + rng.normal(0.0, 0.03, size=n), 0.01, 1.0)
+    mid_band = np.clip(0.20 + rng.normal(0.0, 0.03, size=n), 0.01, 1.0)
+
+    # Downstream visual defect appears `true_lag_steps` later
+    vis = np.clip(0.10 + rng.normal(0.0, 0.025, size=n), 0.0, 1.0)
+    vis[true_lag_steps:] = np.clip(
+        0.92 * high_band[:-true_lag_steps] + rng.normal(0.0, 0.03, size=n - true_lag_steps),
+        0.0,
+        1.0,
+    )
+
+    causal = TransportLagCausalEngine(max_lag_steps=50, sample_dt=0.05, window=220)
+    out = {}
+    for i in range(n):
+        out = causal.update(
+            float(vis[i]),
+            {"low": float(low_band[i]), "mid": float(mid_band[i]), "high": float(high_band[i])},
+        )
+
+    lag_err_s = abs(float(out["best_lag_seconds"]) - 1.50)
+
+    # Adaptive Conformal Prediction FPR guarantee test under normal stream with mild shift
+    acp = AdaptiveConformalCalibrator(target_alpha=0.05, gamma=0.04, window=200)
+    acp.seed_calibration_scores(rng.normal(0.18, 0.04, size=40).clip(0.01, 0.99))
+    conf_out = {}
+    for i in range(120):
+        # Introduce gradual +0.06 illumination drift on normal parts
+        score = float(np.clip(rng.normal(0.18 + 0.0005 * i, 0.04), 0.01, 0.99))
+        conf_out = acp.update(score, is_true_defect=False)
+
+    gate_passed = bool(
+        lag_err_s <= 0.15
+        and out["causal_band"] == "high"
+        and out["peak_corr"] >= 0.80
+        and conf_out["sla_guaranteed"]
+    )
+    return {
+        "true_lag_seconds": 1.50,
+        "discovered_lag_seconds": out["best_lag_seconds"],
+        "lag_error_seconds": round(lag_err_s, 3),
+        "causal_band": out["causal_band"],
+        "peak_corr": out["peak_corr"],
+        "granger_f_stat": out["granger_f_stat"],
+        "conformal_empirical_fpr": conf_out["empirical_fpr"],
+        "conformal_target_alpha": conf_out["target_alpha"],
+        "conformal_sla_guaranteed": conf_out["sla_guaranteed"],
+        "gate_passed": gate_passed,
+    }
+
+
+def run_neural_rsi_eval() -> dict[str, Any]:
+    """Pillar 7: Multi-generation Eval-Gated Neural RSI proving cost reduction & safe promotion."""
+    rng = np.random.default_rng(314)
+    n = 320
+    # 7 features: [vision, low_lag, mid_lag, high_lag, kalman, vel, conf_p]
+    # Non-linear interaction defect: occurs when vision is moderately high AND upstream high_lag is elevated
+    x = rng.uniform(0.05, 0.45, size=(n, 7)).astype(np.float32)
+    y = np.zeros(n, dtype=np.int32)
+    # 35% true defects with non-linear cross-modal signature that linear baseline under-detects
+    def_idx = rng.choice(n, size=int(n * 0.35), replace=False)
+    for idx in def_idx:
+        x[idx, 0] = rng.uniform(0.38, 0.62)  # moderate vision score
+        x[idx, 3] = rng.uniform(0.65, 0.95)  # strong lagged HF bearing acoustic spike
+        x[idx, 4] = rng.uniform(0.42, 0.68)  # kalman score
+        x[idx, 5] = rng.uniform(0.08, 0.35)  # positive velocity
+        x[idx, 6] = rng.uniform(0.01, 0.08)  # tiny conformal p-value
+        y[idx] = 1
+
+    rsi = RSIEvolutionManager(c_escape=120.0, c_scrap=4.0, max_latency_ms=2.0)
+    gens = [rsi.evolve_generation(eval_data=(x, y)) for _ in range(3)]
+
+    baseline_cost = gens[0]["champion_metrics"]["expected_cost_per_100"]
+    promoted_gens = [g for g in gens if g["decision"] == "PROMOTED"]
+    best_cost = min(
+        [baseline_cost] + [g["challenger_metrics"]["expected_cost_per_100"] for g in promoted_gens]
+    )
+    final_f1 = (
+        promoted_gens[-1]["challenger_metrics"]["f1"]
+        if promoted_gens
+        else gens[0]["champion_metrics"]["f1"]
+    )
+    final_lat = (
+        promoted_gens[-1]["challenger_metrics"]["latency_ms"]
+        if promoted_gens
+        else gens[0]["champion_metrics"]["latency_ms"]
+    )
+
+    # Verify rollback works and then re-promote is safe
+    rb = rsi.rollback()
+
+    gate_passed = bool(
+        len(promoted_gens) >= 1
+        and best_cost < baseline_cost
+        and final_f1 >= 0.90
+        and final_lat <= 2.0
+        and rb["rolled_back"]
+    )
+    return {
+        "generations_run": len(gens),
+        "promotions": len(promoted_gens),
+        "baseline_cost_per_100": baseline_cost,
+        "best_rsi_cost_per_100": best_cost,
+        "cost_reduction_pct": round(((baseline_cost - best_cost) / max(baseline_cost, 1e-6)) * 100.0, 1),
+        "final_f1": final_f1,
+        "final_latency_ms": final_lat,
+        "rollback_verified": rb["rolled_back"],
+        "gate_passed": gate_passed,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="VisionGuard Edge Automated Eval Suite")
     parser.add_argument("--quick", action="store_true", help="Run faster eval preset")
@@ -340,8 +466,14 @@ def main() -> int:
     print("[VisionGuard Evals] Pillar 4/5: Running Autonomous Drift-Recovery Eval...")
     autonomy_eval = run_autonomy_drift_eval(engine)
 
-    print("[VisionGuard Evals] Pillar 5/5: Running Multimodal Audio + Kalman Fusion Eval...")
+    print("[VisionGuard Evals] Pillar 5/7: Running Multimodal Audio + Kalman Fusion Eval...")
     kalman_eval = run_kalman_fusion_eval()
+
+    print("[VisionGuard Evals] Pillar 6/7: Running Causal Lag Discovery + Conformal SLA Eval...")
+    causal_eval = run_causal_conformal_eval()
+
+    print("[VisionGuard Evals] Pillar 7/7: Running Multi-Generation Neural RSI Eval...")
+    rsi_eval = run_neural_rsi_eval()
 
     all_passed = bool(
         vision_eval["gate_passed"]
@@ -349,6 +481,8 @@ def main() -> int:
         and plc_eval["gate_passed"]
         and autonomy_eval["gate_passed"]
         and kalman_eval["gate_passed"]
+        and causal_eval["gate_passed"]
+        and rsi_eval["gate_passed"]
     )
 
     report = {
@@ -360,6 +494,8 @@ def main() -> int:
         "plc_eval": plc_eval,
         "autonomy_eval": autonomy_eval,
         "kalman_eval": kalman_eval,
+        "causal_eval": causal_eval,
+        "rsi_eval": rsi_eval,
     }
 
     settings.EVALS_DIR.mkdir(parents=True, exist_ok=True)
@@ -373,7 +509,9 @@ def main() -> int:
     print(f"  3. PLC Determinism   : mean={plc_eval['mean_ms']}ms  max={plc_eval['max_ms']}ms (<10ms SLA)  [{'PASS' if plc_eval['gate_passed'] else 'FAIL'}]")
     print(f"  4. Autonomy Drift    : {autonomy_eval['initial_threshold']} -> {autonomy_eval['adapted_threshold']} (recoveries={autonomy_eval['drift_recoveries']})  [{'PASS' if autonomy_eval['gate_passed'] else 'FAIL'}]")
     print(f"  5. Kalman Fusion     : r={kalman_eval['vision_audio_corr']:.3f}  glitch_suppressed={kalman_eval['single_glitch_suppressed']}  hits={kalman_eval['correlated_fault_hits']}  [{'PASS' if kalman_eval['gate_passed'] else 'FAIL'}]")
-    print(f"  OVERALL VERDICT      : {'ALL GATES PASSED' if all_passed else 'GATE FAILURE'}")
+    print(f"  6. Causal+Conformal  : lag={causal_eval['discovered_lag_seconds']}s (true 1.5s)  band={causal_eval['causal_band']}  FPR={causal_eval['conformal_empirical_fpr']:.3f}  [{'PASS' if causal_eval['gate_passed'] else 'FAIL'}]")
+    print(f"  7. Neural RSI (3gen) : $/100 {rsi_eval['baseline_cost_per_100']} -> {rsi_eval['best_rsi_cost_per_100']} (-{rsi_eval['cost_reduction_pct']}%)  F1={rsi_eval['final_f1']:.4f}  [{'PASS' if rsi_eval['gate_passed'] else 'FAIL'}]")
+    print(f"  OVERALL VERDICT      : {'ALL 7 GATES PASSED' if all_passed else 'GATE FAILURE'}")
     print(f"  Report Saved         : {out_path}")
     print("=================================================================\n")
 

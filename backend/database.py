@@ -113,6 +113,22 @@ class InspectionDatabase:
                 ON autonomous_events (timestamp DESC);
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rsi_generations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    parent_version TEXT NOT NULL,
+                    challenger_version TEXT NOT NULL,
+                    active_version TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    champion_metrics_json TEXT DEFAULT '{}',
+                    challenger_metrics_json TEXT DEFAULT '{}',
+                    mutation_json TEXT DEFAULT '{}'
+                );
+                """
+            )
             cur.execute("SELECT shift_started_at FROM shift_meta WHERE id = 1;")
             if cur.fetchone() is None:
                 cur.execute(
@@ -392,6 +408,65 @@ class InspectionDatabase:
                     }
                 )
             return out
+
+    def log_rsi_generation(self, record: dict[str, Any]) -> int:
+        """Persist an auditable RSI Champion-Challenger generation result."""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO rsi_generations (
+                    timestamp, generation, parent_version, challenger_version,
+                    active_version, decision, champion_metrics_json,
+                    challenger_metrics_json, mutation_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    str(record.get("timestamp", _utc_now_iso())),
+                    int(record.get("generation", 0)),
+                    str(record.get("parent_version", "")),
+                    str(record.get("challenger_version", "")),
+                    str(record.get("active_version", "")),
+                    str(record.get("decision", "REJECTED")),
+                    json.dumps(record.get("champion_metrics", {})),
+                    json.dumps(record.get("challenger_metrics", {})),
+                    json.dumps(record.get("mutation", {})),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_rsi_generations(self, limit: int = 12) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                SELECT id, timestamp, generation, parent_version, challenger_version,
+                       active_version, decision, champion_metrics_json,
+                       challenger_metrics_json, mutation_json
+                FROM rsi_generations
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (int(limit),),
+            )
+            rows = []
+            for r in cur.fetchall():
+                rows.append(
+                    {
+                        "id": r["id"],
+                        "timestamp": r["timestamp"],
+                        "generation": r["generation"],
+                        "parent_version": r["parent_version"],
+                        "challenger_version": r["challenger_version"],
+                        "active_version": r["active_version"],
+                        "decision": r["decision"],
+                        "champion_metrics": json.loads(r["champion_metrics_json"] or "{}"),
+                        "challenger_metrics": json.loads(r["challenger_metrics_json"] or "{}"),
+                        "mutation": json.loads(r["mutation_json"] or "{}"),
+                    }
+                )
+            return rows
 
     def close(self) -> None:
         with self._lock:
