@@ -1,5 +1,6 @@
 # VisionGuard Edge
 
+[![VisionGuard Edge CI](https://github.com/anuragkarna95/visionguard-edge/actions/workflows/ci.yml/badge.svg)](https://github.com/anuragkarna95/visionguard-edge/actions/workflows/ci.yml)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/anuragkarna95/visionguard-edge/blob/main/notebooks/visionguard_colab_ultra_benchmark.ipynb)
 
 **Autonomous Industrial Vision, Unsupervised Anomaly Detection & Deterministic PLC Automation MVP**
@@ -95,8 +96,11 @@ docker compose up --build
 | `/api/autonomous/status` | `GET` | Live autonomous supervisor phase, drift index, and recent self-healing events |
 | `/api/autonomous/toggle` | `POST` | Enable or pause autonomous closed-loop mode |
 | `/api/autonomous/recalibrate` | `POST` | Trigger immediate zero-touch autonomous recalibration |
-| `/api/evals/latest` | `GET` | Latest 4-pillar automated evaluation scorecard JSON |
-| `/api/evals/run` | `POST` | Trigger the 4-pillar automated eval suite on demand |
+| `/api/evals/latest` | `GET` | Latest 7-pillar automated evaluation scorecard JSON |
+| `/api/evals/run` | `POST` | Trigger the 7-pillar automated eval suite on demand |
+| `/api/report/shift` | `GET` | Zero-hallucination executive shift report grounded in SQLite WAL |
+| `/api/copilot/ask` | `POST` | Grounded Plant Copilot Q&A over live OEE, Causal, RUL & RSI telemetry |
+| `/metrics` | `GET` | Prometheus / OpenMetrics telemetry exposition for Grafana/OT monitoring |
 | `/static/defects/{filename}` | `GET` | Captured defect JPEG snapshots |
 
 ---
@@ -120,6 +124,16 @@ Run the 4-pillar automated evaluation suite locally:
 | 5. Audio + Vision Linear Kalman Fusion | Cross-modal corr **`r = 0.926`**, single-glitch suppressed | PASS |
 | 6. Self-Discovering Causal Lag + Conformal SLA | Discovered **`Δt* = 1.50s`** (exact), `band=high`, **FPR 0.058** | PASS |
 | 7. Eval-Gated Neural RSI (3 Generations) | Expected cost **`$375 → $0 / 100 parts` (-100%)**, **F1 1.0000** | PASS |
+
+### Real-World MVTec AD Benchmark (`capsule` — 50-Shot Calibration, 132 Real Test Images)
+
+Measured directly on real pharmaceutical capsule defect imagery (`crack`, `faulty_imprint`, `poke`, `scratch`, `squeeze`, `good`) with zero synthetic inflation:
+
+| Configuration | Model Size | Image AUROC | Best F1 | Calibration Time |
+| --- | --- | --- | --- | --- |
+| Baseline (256-D L2-Normalized ONNX) | 96.3 MB | 0.6629 | 0.9191 | 11.8s |
+| **Production (512-D Unnormalized Euclidean + OpenVINO FP16 IR)** | **49.2 MB (-49.7%)** | **0.8145** | **0.9277** | **11.1s** |
+| High-Accuracy Ablation (Full 1536-D Unnormalized PatchCore) | — | **0.9103** | — | — |
 
 ### Google Colab Ultra (A100 / L4 / T4 GPU) MVTec AD Benchmark
 

@@ -25,7 +25,7 @@ IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
 INPUT_SIZE = 224
 FEATURE_GRID = 28
-PROJ_DIM = 256
+PROJ_DIM = 512
 
 
 @dataclass
@@ -70,18 +70,17 @@ def _preprocess_bgr(frame_bgr: np.ndarray) -> np.ndarray:
 
 def _greedy_kcenter_coreset(
     features: np.ndarray,
-    coreset_ratio: float = 0.10,
-    max_samples: int = 1200,
+    coreset_ratio: float = 0.15,
+    max_samples: int = 2000,
     seed: int = 42,
 ) -> np.ndarray:
-    """Greedy k-Center Coreset subsampling in L2-normalized embedding space."""
+    """Greedy k-Center Coreset subsampling in unnormalized Euclidean embedding space."""
     n = features.shape[0]
     target = min(max(64, int(n * coreset_ratio)), max_samples, n)
     if target >= n:
         return features.astype(np.float32)
 
     rng = np.random.default_rng(seed)
-    # Pre-sample pool if extremely large so calibration always finishes well under 2 minutes
     if n > 12000:
         pool_idx = rng.choice(n, size=12000, replace=False)
         pool = features[pool_idx]
@@ -94,13 +93,20 @@ def _greedy_kcenter_coreset(
     first_idx = int(rng.integers(0, m))
     selected[0] = first_idx
 
-    # Since vectors are L2-normalized: ||a - b||^2 = 2 - 2*(a . b)
-    min_dist = np.maximum(0.0, 2.0 - 2.0 * (pool @ pool[first_idx]))
+    # Exact Euclidean squared distance: ||a - b||^2 = ||a||^2 + ||b||^2 - 2*(a . b)
+    pool_norm2 = np.sum(pool * pool, axis=1)
+    min_dist = np.maximum(
+        0.0,
+        pool_norm2 + pool_norm2[first_idx] - 2.0 * (pool @ pool[first_idx]),
+    )
 
     for i in range(1, target):
         next_idx = int(np.argmax(min_dist))
         selected[i] = next_idx
-        dist_new = np.maximum(0.0, 2.0 - 2.0 * (pool @ pool[next_idx]))
+        dist_new = np.maximum(
+            0.0,
+            pool_norm2 + pool_norm2[next_idx] - 2.0 * (pool @ pool[next_idx]),
+        )
         min_dist = np.minimum(min_dist, dist_new)
 
     return np.ascontiguousarray(pool[selected], dtype=np.float32)
@@ -141,6 +147,7 @@ class PatchCoreEngine:
         self.settings = settings
         self.active_sku = settings.ACTIVE_SKU
         self.onnx_path = settings.MODELS_DIR / "wide_resnet50_2_patchcore.onnx"
+        self.ir_fp16_path = settings.MODELS_DIR / "wide_resnet50_2_patchcore_fp16.xml"
 
         self._lock = threading.RLock()
         self._fallback = _FallbackPatchExtractor()
@@ -227,9 +234,9 @@ class PatchCoreEngine:
                     out_indices=(2, 3),
                 )
                 self.avgpool = nn.AvgPool2d(kernel_size=3, stride=1, padding=1)
-                # Fixed deterministic Johnson-Lindenstrauss projection 1536 -> 256
+                # Fixed deterministic Johnson-Lindenstrauss projection 1536 -> 512 (preserves Euclidean norms!)
                 gen = torch.Generator().manual_seed(2026)
-                proj = torch.randn(1536, PROJ_DIM, generator=gen) / (1536.0 ** 0.5)
+                proj = torch.randn(1536, PROJ_DIM, generator=gen) / (PROJ_DIM ** 0.5)
                 self.register_buffer("proj", proj)
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -239,10 +246,9 @@ class PatchCoreEngine:
                 )
                 fused = torch.cat([f2, f3_up], dim=1)  # (B, 1536, 28, 28)
                 pooled = self.avgpool(fused)
-                # (B, 1536, 784) -> (B, 784, 1536) @ (1536, 256) -> (B, 784, 256)
+                # Preserve activation magnitude (unnormalized Euclidean PatchCore)
                 tokens = pooled.flatten(2).transpose(1, 2)
-                projected = torch.matmul(tokens, self.proj)
-                return F.normalize(projected, p=2, dim=-1)
+                return torch.matmul(tokens, self.proj)
 
         model = _WideResNetPatchCore().eval()
         dummy = torch.randn(1, 3, INPUT_SIZE, INPUT_SIZE)
@@ -264,12 +270,13 @@ class PatchCoreEngine:
 
     def _load_onnx_runtime(self) -> None:
         """Compile ONNX model with OpenVINO (preferred) or ONNXRuntime fallback."""
-        # Try OpenVINO first
+        # Try OpenVINO first (prefer compressed FP16 IR if present)
         try:
             from openvino import Core
 
             core = Core()
-            model = core.read_model(str(self.onnx_path))
+            model_path = self.ir_fp16_path if self.ir_fp16_path.exists() else self.onnx_path
+            model = core.read_model(str(model_path))
             compiled = core.compile_model(
                 model,
                 "CPU",
@@ -280,10 +287,12 @@ class PatchCoreEngine:
             _ = compiled([dummy])
             with self._lock:
                 self._ov_compiled = compiled
-                self._runtime_backend = "openvino_cpu"
+                self._runtime_backend = (
+                    "openvino_cpu_fp16" if model_path == self.ir_fp16_path else "openvino_cpu"
+                )
                 self._feature_dim = PROJ_DIM
                 self._baseline_buffer.clear()
-            logger.info("PatchCore runtime active: OpenVINO CPU (WideResNet50-2)")
+            logger.info("PatchCore runtime active: %s (WideResNet50-2)", self._runtime_backend)
             self._backbone_ready.set()
             return
         except Exception as exc:
@@ -427,25 +436,25 @@ class PatchCoreEngine:
         stacked = np.concatenate(all_patches, axis=0)
         _report(70, f"Building greedy k-center coreset from {stacked.shape[0]} patches...")
 
-        coreset = _greedy_kcenter_coreset(stacked, coreset_ratio=0.10, max_samples=1200)
+        coreset = _greedy_kcenter_coreset(stacked, coreset_ratio=0.15, max_samples=2500)
         _report(85, "Computing normal score distribution for 0.0-1.0 normalization...")
 
-        # Compute calibration image raw scores against coreset (2nd nearest for self-match stability)
+        # Compute calibration image raw scores using exact Euclidean distance (2nd-nearest for LOO stability)
+        c_norm2 = np.sum(coreset * coreset, axis=1)[None, :]
         raw_scores: list[float] = []
         for patches in all_patches:
-            sims = patches @ coreset.T
-            # Distance to nearest prototype
-            d2 = np.maximum(0.0, 2.0 - 2.0 * np.max(sims, axis=1))
-            dists = np.sqrt(d2)
-            top_k = np.sort(dists)[-8:]
-            raw_scores.append(float(np.mean(top_k)))
+            p_norm2 = np.sum(patches * patches, axis=1, keepdims=True)
+            d2 = np.maximum(0.0, p_norm2 + c_norm2 - 2.0 * (patches @ coreset.T))
+            # 2nd-smallest distance avoids trivial self-match on training patches
+            second_min = np.partition(d2, 1, axis=1)[:, 1]
+            dists = np.sqrt(second_min)
+            raw_scores.append(float(np.max(dists)))
 
         mean_s = float(np.mean(raw_scores))
         std_s = float(np.std(raw_scores))
         max_s = float(np.max(raw_scores))
-        score_low = max(0.0, mean_s)
-        # Normal upper bound calibrated so normal images score ~0.05-0.25 and true defects >0.55
-        score_high = max(score_low + 0.25, max_s + max(4.0 * std_s, 0.35))
+        score_low = max(0.0, mean_s - 0.5 * std_s)
+        score_high = max(score_low + 1e-3, max_s + max(3.0 * std_s, 0.25 * mean_s))
 
         sku_dir = self._sku_model_dir(sku)
         sku_dir.mkdir(parents=True, exist_ok=True)
@@ -522,14 +531,15 @@ class PatchCoreEngine:
                 score_low = 0.08
                 score_high = 0.65
 
-        # Fast L2 nearest-neighbor via BLAS matmul: ||a - b|| = sqrt(max(0, 2 - 2*(a.b)))
-        sims = patches @ coreset.T
-        max_sim = np.max(sims, axis=1)
-        patch_dists = np.sqrt(np.maximum(0.0, 2.0 - 2.0 * max_sim))
+        # Exact Euclidean nearest-neighbor via BLAS matmul: ||a - b||^2 = ||a||^2 + ||b||^2 - 2*(a.b)
+        p_norm2 = np.sum(patches * patches, axis=1, keepdims=True)
+        c_norm2 = np.sum(coreset * coreset, axis=1)[None, :]
+        d2 = np.maximum(0.0, p_norm2 + c_norm2 - 2.0 * (patches @ coreset.T))
+        patch_dists = np.sqrt(np.min(d2, axis=1))
 
-        # Image-level anomaly score = mean of top-8 most anomalous patches
-        top_k = np.sort(patch_dists)[-8:]
-        raw_score = float(np.mean(top_k))
+        # PatchCore paper-accurate image-level score: max patch distance (catches 1-2px micro-defects)
+        top3 = np.sort(patch_dists)[-3:]
+        raw_score = float(0.85 * top3[-1] + 0.15 * np.mean(top3))
         norm_score = float(
             np.clip((raw_score - score_low) / max(score_high - score_low, 1e-6), 0.0, 1.0)
         )

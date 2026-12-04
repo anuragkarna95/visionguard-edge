@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,7 @@ from backend.causal_conformal import (
     TransportLagCausalEngine,
 )
 from backend.config import settings
+from backend.copilot import GroundedPlantCopilot, format_prometheus_metrics
 from backend.database import InspectionDatabase
 from backend.engine import PatchCoreEngine, SecondaryInspector
 from backend.plc_trigger import PLCController
@@ -296,6 +297,10 @@ class AutonomousToggleRequest(BaseModel):
     enabled: bool
 
 
+class CopilotQuestionRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=500)
+
+
 # --- Runtime App State ---
 class AppState:
     db: InspectionDatabase
@@ -310,6 +315,7 @@ class AppState:
     conformal: AdaptiveConformalCalibrator
     cost_controller: CostOptimalController
     rsi_manager: RSIEvolutionManager
+    copilot: GroundedPlantCopilot
     supervisor: AutonomousSupervisor
     anomaly_threshold: float
     critical_threshold: float
@@ -354,6 +360,7 @@ async def lifespan(_app: FastAPI):
     state.conformal = AdaptiveConformalCalibrator()
     state.cost_controller = CostOptimalController()
     state.rsi_manager = RSIEvolutionManager(db_log_cb=state.db.log_rsi_generation)
+    state.copilot = GroundedPlantCopilot()
     state.supervisor = AutonomousSupervisor(
         settings=settings,
         grabber=state.grabber,
@@ -599,6 +606,27 @@ async def api_rsi_evolve() -> dict[str, Any]:
 async def api_rsi_rollback() -> dict[str, Any]:
     res = state.rsi_manager.rollback()
     return {"ok": res["rolled_back"], "rollback": res, "rsi": state.rsi_manager.status()}
+
+
+@app.get("/api/report/shift")
+async def api_shift_report() -> dict[str, Any]:
+    snapshot = await api_status()
+    return state.copilot.build_shift_report(snapshot)
+
+
+@app.post("/api/copilot/ask")
+async def api_copilot_ask(payload: CopilotQuestionRequest) -> dict[str, Any]:
+    snapshot = await api_status()
+    return state.copilot.answer_question(payload.question, snapshot)
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+async def prometheus_metrics() -> PlainTextResponse:
+    snapshot = await api_status()
+    return PlainTextResponse(
+        content=format_prometheus_metrics(snapshot),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.post("/api/plc/test")
