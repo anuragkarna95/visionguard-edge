@@ -1,0 +1,32 @@
+# Python / Virtualenv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & local runtime config
+.env
+.env.local
+
+# Runtime data, databases, model binaries, and defect captures
+data/visionguard.db
+data/visionguard.db-shm
+data/visionguard.db-wal
+data/models/*
+data/defects/*
+data/calibration/*
+data/active_learning/*
+!data/models/.gitkeep
+!data/defects/.gitkeep
+!data/calibration/.gitkeep
+!data/active_learning/.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

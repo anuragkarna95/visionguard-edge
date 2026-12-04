@@ -1,0 +1,706 @@
+"""VisionGuard Edge — FastAPI Backend, Zero-Backlog FrameGrabber, and WebSocket HMI Stream."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import math
+import re
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from backend.alerts import AlertDispatcher
+from backend.config import settings
+from backend.database import InspectionDatabase
+from backend.engine import PatchCoreEngine, SecondaryInspector, escalate_to_vlm
+from backend.plc_trigger import PLCController
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("visionguard.main")
+
+
+class FrameGrabber:
+    """Zero-backlog frame capture thread supporting webcam, RTSP, video, folder, and synthetic conveyor."""
+
+    def __init__(self, source: str, width: int = 640, height: int = 480, target_fps: int = 30) -> None:
+        self.width = width
+        self.height = height
+        self.target_fps = max(1, target_fps)
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._source_str = str(source)
+        self._active_mode = "INITIALIZING"
+        self._latest_frame: Optional[np.ndarray] = None
+        self._frame_id = 0
+        self._capture_fps = 0.0
+        self._last_error: Optional[str] = None
+        self._reload_requested = threading.Event()
+        self._synth_tick = 0
+
+        self._thread = threading.Thread(target=self._run, name="frame-grabber", daemon=True)
+        self._thread.start()
+
+    def set_source(self, new_source: str) -> None:
+        with self._lock:
+            self._source_str = str(new_source)
+            self._last_error = None
+            self._reload_requested.set()
+
+    def get_latest_frame(self) -> tuple[Optional[np.ndarray], int]:
+        with self._lock:
+            if self._latest_frame is None:
+                return None, self._frame_id
+            return self._latest_frame.copy(), self._frame_id
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "configured_source": self._source_str,
+                "active_mode": self._active_mode,
+                "frame_id": self._frame_id,
+                "capture_fps": round(self._capture_fps, 1),
+                "resolution": f"{self.width}x{self.height}",
+                "last_error": self._last_error,
+            }
+
+    def _generate_synthetic_conveyor_frame(self) -> np.ndarray:
+        """Render a realistic dark industrial conveyor belt with moving metal part & periodic defects."""
+        self._synth_tick += 1
+        w, h = self.width, self.height
+        frame = np.full((h, w, 3), (24, 27, 32), dtype=np.uint8)
+
+        # Conveyor belt slats moving left-to-right
+        offset = (self._synth_tick * 6) % 48
+        for x in range(-48, w + 48, 48):
+            cv2.line(frame, (x + offset, 40), (x + offset, h - 40), (36, 40, 48), 2)
+        cv2.line(frame, (0, 40), (w, 40), (70, 78, 90), 3)
+        cv2.line(frame, (0, h - 40), (w, h - 40), (70, 78, 90), 3)
+
+        # Brushed aluminum housing centered with subtle jitter
+        jx = int(math.sin(self._synth_tick * 0.15) * 4)
+        jy = int(math.cos(self._synth_tick * 0.12) * 3)
+        pw, ph = 240, 170
+        x1 = (w - pw) // 2 + jx
+        y1 = (h - ph) // 2 + jy
+        x2, y2 = x1 + pw, y1 + ph
+
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (168, 176, 184), -1)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (215, 222, 230), 2)
+        # Mounting bore holes
+        for cx, cy in ((x1 + 26, y1 + 26), (x2 - 26, y1 + 26), (x1 + 26, y2 - 26), (x2 - 26, y2 - 26)):
+            cv2.circle(frame, (cx, cy), 10, (32, 36, 42), -1)
+            cv2.circle(frame, (cx, cy), 10, (110, 118, 128), 2)
+
+        # Center precision bearing ring
+        cv2.circle(frame, (x1 + pw // 2, y1 + ph // 2), 34, (130, 138, 148), 6)
+        cv2.circle(frame, (x1 + pw // 2, y1 + ph // 2), 20, (42, 46, 52), -1)
+
+        # Laser-etched batch/expiry marking
+        cv2.putText(
+            frame,
+            "LOT-VG2026A",
+            (x1 + 48, y1 + 32),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (40, 45, 52),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            frame,
+            "EXP:2027-12",
+            (x1 + 52, y2 - 18),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (40, 45, 52),
+            1,
+            cv2.LINE_AA,
+        )
+
+        # Inject a periodic simulated surface defect (scratch / burn / dent) every ~120 frames
+        cycle = self._synth_tick % 120
+        if 95 <= cycle <= 112:
+            # High-contrast surface gouge / burn mark
+            cv2.line(frame, (x1 + 65, y1 + 55), (x1 + 175, y1 + 125), (20, 20, 180), 6)
+            cv2.circle(frame, (x1 + 145, y1 + 98), 18, (25, 35, 165), -1)
+            cv2.circle(frame, (x1 + 145, y1 + 98), 10, (15, 15, 30), -1)
+
+        # Subtle sensor noise
+        noise = np.random.normal(0, 2.0, frame.shape).astype(np.int16)
+        frame = np.clip(frame.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        return frame
+
+    def _open_source(self, source_str: str) -> tuple[str, Any]:
+        """Attempt to open webcam, RTSP stream, video file, or image folder."""
+        cleaned = source_str.strip()
+        if cleaned.lower() == "synthetic":
+            return "SYNTHETIC_CONVEYOR", None
+
+        path = Path(cleaned)
+        if path.is_dir():
+            imgs = sorted(
+                p
+                for p in path.glob("*")
+                if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+            )
+            if imgs:
+                return "FOLDER_REPLAY", imgs
+            self._last_error = f"Folder {cleaned} has no readable images; using synthetic conveyor."
+            return "SYNTHETIC_CONVEYOR", None
+
+        cap_arg: Any = int(cleaned) if cleaned.isdigit() else cleaned
+        cap = cv2.VideoCapture(cap_arg)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            ok, test_frame = cap.read()
+            if ok and test_frame is not None:
+                mode = (
+                    "WEBCAM"
+                    if cleaned.isdigit()
+                    else ("RTSP_STREAM" if cleaned.lower().startswith("rtsp://") else "VIDEO_FILE")
+                )
+                return mode, cap
+            cap.release()
+
+        self._last_error = f"Source '{cleaned}' unavailable; running synthetic conveyor fallback."
+        logger.warning(self._last_error)
+        return "SYNTHETIC_CONVEYOR", None
+
+    def _run(self) -> None:
+        mode, handle = self._open_source(self._source_str)
+        with self._lock:
+            self._active_mode = mode
+        folder_idx = 0
+        frame_interval = 1.0 / self.target_fps
+        fps_t0 = time.perf_counter()
+        fps_frames = 0
+
+        while not self._stop_event.is_set():
+            if self._reload_requested.is_set():
+                self._reload_requested.clear()
+                if isinstance(handle, cv2.VideoCapture):
+                    handle.release()
+                mode, handle = self._open_source(self._source_str)
+                folder_idx = 0
+                with self._lock:
+                    self._active_mode = mode
+
+            loop_start = time.perf_counter()
+            frame: Optional[np.ndarray] = None
+
+            if mode == "FOLDER_REPLAY" and isinstance(handle, list) and handle:
+                img = cv2.imread(str(handle[folder_idx % len(handle)]))
+                folder_idx += 1
+                if img is not None:
+                    frame = cv2.resize(img, (self.width, self.height))
+                time.sleep(frame_interval)
+            elif mode in {"WEBCAM", "RTSP_STREAM", "VIDEO_FILE"} and isinstance(
+                handle, cv2.VideoCapture
+            ):
+                ok, raw = handle.read()
+                if not ok or raw is None:
+                    if mode == "VIDEO_FILE":
+                        handle.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        continue
+                    # Re-open or fallback
+                    handle.release()
+                    mode, handle = "SYNTHETIC_CONVEYOR", None
+                    with self._lock:
+                        self._active_mode = mode
+                        self._last_error = "Camera stream lost; switched to synthetic conveyor."
+                    continue
+                if raw.shape[1] != self.width or raw.shape[0] != self.height:
+                    frame = cv2.resize(raw, (self.width, self.height))
+                else:
+                    frame = raw
+            else:
+                frame = self._generate_synthetic_conveyor_frame()
+                elapsed = time.perf_counter() - loop_start
+                if elapsed < frame_interval:
+                    time.sleep(frame_interval - elapsed)
+
+            if frame is not None:
+                with self._lock:
+                    self._latest_frame = frame
+                    self._frame_id += 1
+                fps_frames += 1
+                now = time.perf_counter()
+                if now - fps_t0 >= 1.0:
+                    with self._lock:
+                        self._capture_fps = fps_frames / (now - fps_t0)
+                    fps_frames = 0
+                    fps_t0 = now
+
+        if isinstance(handle, cv2.VideoCapture):
+            handle.release()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._thread.join(timeout=2.0)
+
+
+# --- Pydantic Request Schemas ---
+class ThresholdUpdate(BaseModel):
+    anomaly_threshold: float = Field(..., ge=0.05, le=0.99)
+    critical_threshold: Optional[float] = Field(default=None, ge=0.10, le=0.99)
+
+
+class SourceUpdate(BaseModel):
+    source: str = Field(..., min_length=1)
+
+
+class PLCTestRequest(BaseModel):
+    pulse_ms: Optional[int] = Field(default=None, ge=5, le=2000)
+
+
+class CalibrateCaptureRequest(BaseModel):
+    sku: str = Field(default="default_sku", min_length=1, max_length=64)
+    count: int = Field(default=30, ge=3, le=100)
+    interval_ms: int = Field(default=80, ge=20, le=1000)
+
+
+class CalibrateTrainRequest(BaseModel):
+    sku: str = Field(default="default_sku", min_length=1, max_length=64)
+
+
+# --- Runtime App State ---
+class AppState:
+    db: InspectionDatabase
+    plc: PLCController
+    alerts: AlertDispatcher
+    engine: PatchCoreEngine
+    secondary: SecondaryInspector
+    grabber: FrameGrabber
+    anomaly_threshold: float
+    critical_threshold: float
+    last_defect_saved_at: float = 0.0
+    calibration_capture_progress: dict[str, Any] = {
+        "capturing": False,
+        "sku": "default_sku",
+        "captured": 0,
+        "target": 30,
+    }
+
+
+state = AppState()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings.ensure_directories()
+    state.anomaly_threshold = settings.ANOMALY_THRESHOLD
+    state.critical_threshold = settings.CRITICAL_THRESHOLD
+    state.db = InspectionDatabase(settings.DB_PATH)
+    state.plc = PLCController(settings)
+    state.alerts = AlertDispatcher(settings)
+    state.engine = PatchCoreEngine(settings, lazy_backbone=True)
+    state.secondary = SecondaryInspector(settings)
+    state.grabber = FrameGrabber(
+        source=settings.VIDEO_SOURCE,
+        width=settings.FRAME_WIDTH,
+        height=settings.FRAME_HEIGHT,
+        target_fps=settings.TARGET_FPS,
+    )
+    logger.info("VisionGuard Edge started on http://0.0.0.0:8000")
+    yield
+    state.grabber.stop()
+    state.plc.close()
+    await state.alerts.close()
+    state.db.close()
+    logger.info("VisionGuard Edge shut down cleanly.")
+
+
+app = FastAPI(title=settings.APP_NAME, version="1.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.mount(
+    "/static/defects",
+    StaticFiles(directory=str(settings.DEFECTS_DIR)),
+    name="defects_static",
+)
+
+
+def _safe_sku(sku: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_\-]", "_", sku).strip("_") or "default_sku"
+
+
+def _draw_hud(
+    frame_bgr: np.ndarray,
+    *,
+    is_defect: bool,
+    severity: str,
+    score: float,
+    fps: float,
+    inference_ms: float,
+    plc_ms: float,
+    sku: str,
+) -> np.ndarray:
+    """Render high-contrast industrial HUD banner directly onto the streamed frame."""
+    annotated = frame_bgr.copy()
+    h, w = annotated.shape[:2]
+
+    # Top translucent bar
+    overlay = annotated.copy()
+    cv2.rectangle(overlay, (0, 0), (w, 38), (12, 16, 22), -1)
+    cv2.addWeighted(overlay, 0.78, annotated, 0.22, 0, annotated)
+
+    status_color = (40, 220, 95) if not is_defect else ((0, 0, 255) if severity == "CRITICAL" else (0, 165, 255))
+    status_label = "PASS" if not is_defect else f"FAIL [{severity}]"
+
+    cv2.rectangle(annotated, (8, 6), (168, 32), status_color, -1)
+    cv2.putText(
+        annotated,
+        status_label,
+        (16, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (10, 14, 18),
+        2,
+        cv2.LINE_AA,
+    )
+
+    hud_text = f"SKU:{sku} | SCORE:{score:.3f} | {fps:.1f} FPS | INF:{inference_ms:.1f}ms | PLC:{plc_ms:.2f}ms"
+    cv2.putText(
+        annotated,
+        hud_text,
+        (178, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.44,
+        (230, 238, 248),
+        1,
+        cv2.LINE_AA,
+    )
+    return annotated
+
+
+@app.get("/")
+async def serve_dashboard() -> FileResponse:
+    index_path = settings.FRONTEND_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Frontend index.html not found")
+    return FileResponse(str(index_path))
+
+
+@app.get("/api/status")
+async def api_status() -> dict[str, Any]:
+    return {
+        "app": settings.APP_NAME,
+        "status": "ONLINE",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "thresholds": {
+            "anomaly_threshold": state.anomaly_threshold,
+            "critical_threshold": state.critical_threshold,
+            "vlm_uncertain_low": settings.VLM_UNCERTAIN_LOW,
+            "vlm_uncertain_high": settings.VLM_UNCERTAIN_HIGH,
+        },
+        "camera": state.grabber.status(),
+        "engine": state.engine.status(),
+        "plc": state.plc.status(),
+        "oee": state.db.get_shift_oee(hours=8),
+    }
+
+
+@app.post("/api/config/threshold")
+async def api_update_threshold(payload: ThresholdUpdate) -> dict[str, Any]:
+    state.anomaly_threshold = round(payload.anomaly_threshold, 3)
+    if payload.critical_threshold is not None:
+        state.critical_threshold = round(
+            max(payload.critical_threshold, state.anomaly_threshold + 0.05), 3
+        )
+    return {
+        "updated": True,
+        "anomaly_threshold": state.anomaly_threshold,
+        "critical_threshold": state.critical_threshold,
+    }
+
+
+@app.post("/api/config/source")
+async def api_update_source(payload: SourceUpdate) -> dict[str, Any]:
+    state.grabber.set_source(payload.source)
+    await asyncio.sleep(0.15)
+    return {"updated": True, "camera": state.grabber.status()}
+
+
+@app.post("/api/plc/test")
+async def api_plc_test(payload: Optional[PLCTestRequest] = None) -> dict[str, Any]:
+    pulse_ms = payload.pulse_ms if payload is not None else None
+    result = state.plc.trigger_reject(pulse_ms=pulse_ms)
+    return {"ok": True, "plc_event": result, "plc_status": state.plc.status()}
+
+
+@app.post("/api/calibrate/capture")
+async def api_calibrate_capture(payload: CalibrateCaptureRequest) -> dict[str, Any]:
+    sku = _safe_sku(payload.sku)
+    sku_dir = settings.CALIBRATION_DIR / sku
+    sku_dir.mkdir(parents=True, exist_ok=True)
+    # Clear old frames for fresh golden set
+    for old in sku_dir.glob("*.jpg"):
+        old.unlink(missing_ok=True)
+
+    state.calibration_capture_progress = {
+        "capturing": True,
+        "sku": sku,
+        "captured": 0,
+        "target": payload.count,
+    }
+
+    captured = 0
+    interval_s = payload.interval_ms / 1000.0
+    deadline = time.perf_counter() + max(10.0, payload.count * interval_s * 3.0)
+    last_frame_id = -1
+
+    while captured < payload.count and time.perf_counter() < deadline:
+        frame, fid = state.grabber.get_latest_frame()
+        if frame is not None and fid != last_frame_id:
+            last_frame_id = fid
+            out_file = sku_dir / f"golden_{captured + 1:03d}.jpg"
+            cv2.imwrite(str(out_file), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            captured += 1
+            state.calibration_capture_progress["captured"] = captured
+        await asyncio.sleep(interval_s)
+
+    state.calibration_capture_progress["capturing"] = False
+    return {
+        "ok": captured >= 3,
+        "sku": sku,
+        "captured": captured,
+        "target": payload.count,
+        "image_dir": str(sku_dir),
+    }
+
+
+@app.post("/api/calibrate/train")
+async def api_calibrate_train(payload: CalibrateTrainRequest) -> dict[str, Any]:
+    sku = _safe_sku(payload.sku)
+    sku_dir = settings.CALIBRATION_DIR / sku
+    if not sku_dir.exists() or len(list(sku_dir.glob("*.jpg"))) < 3:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Not enough calibration images for SKU '{sku}'. Capture frames first.",
+        )
+
+    def _run_training() -> None:
+        try:
+            state.engine.calibrate_line(sku=sku, image_dir=sku_dir)
+        except Exception as exc:
+            logger.exception("Calibration failed for SKU '%s'", sku)
+            state.engine.calibration_state.update(
+                {"status": "ERROR", "message": str(exc), "progress": 0}
+            )
+
+    threading.Thread(target=_run_training, name=f"calibrate-{sku}", daemon=True).start()
+    return {
+        "started": True,
+        "sku": sku,
+        "status": state.engine.calibration_state,
+    }
+
+
+@app.get("/api/calibrate/status")
+async def api_calibrate_status() -> dict[str, Any]:
+    return {
+        "capture": state.calibration_capture_progress,
+        "training": state.engine.calibration_state,
+        "engine": {
+            "active_sku": state.engine.active_sku,
+            "calibrated": state.engine.status()["calibrated"],
+            "runtime_backend": state.engine.status()["runtime_backend"],
+        },
+    }
+
+
+@app.get("/api/oee")
+async def api_oee() -> dict[str, Any]:
+    return state.db.get_shift_oee(hours=8)
+
+
+@app.post("/api/oee/reset")
+async def api_oee_reset() -> dict[str, Any]:
+    reset_at = state.db.reset_shift_stats()
+    return {"reset": True, "shift_started_at": reset_at, "oee": state.db.get_shift_oee(hours=8)}
+
+
+@app.get("/api/defects")
+async def api_defects(limit: int = 24) -> dict[str, Any]:
+    return {"defects": state.db.get_recent_defects(limit=min(max(limit, 1), 100))}
+
+
+@app.websocket("/ws/stream")
+async def ws_stream(websocket: WebSocket) -> None:
+    """Real-time annotated video + inspection telemetry WebSocket stream."""
+    await websocket.accept()
+    last_frame_id = -1
+    stream_t0 = time.perf_counter()
+    stream_frames = 0
+    stream_fps = 0.0
+
+    try:
+        while True:
+            frame, fid = state.grabber.get_latest_frame()
+            if frame is None or fid == last_frame_id:
+                await asyncio.sleep(0.01)
+                continue
+            last_frame_id = fid
+
+            # Run PatchCore + Secondary inspection in worker thread to keep event loop snappy
+            result = await asyncio.to_thread(
+                state.engine.inspect_frame,
+                frame,
+                state.anomaly_threshold,
+                state.critical_threshold,
+                True,
+            )
+            sec = await asyncio.to_thread(state.secondary.inspect, frame)
+
+            plc_ms = 0.0
+            plc_triggered = False
+            if result.is_defect:
+                plc_evt = state.plc.trigger_reject()
+                plc_ms = float(plc_evt["latency_ms"])
+                plc_triggered = True
+
+            # Update streaming FPS
+            stream_frames += 1
+            now = time.perf_counter()
+            if now - stream_t0 >= 0.5:
+                stream_fps = stream_frames / (now - stream_t0)
+                stream_frames = 0
+                stream_t0 = now
+
+            display_img = result.overlay_bgr if result.overlay_bgr is not None else frame
+            annotated = _draw_hud(
+                display_img,
+                is_defect=result.is_defect,
+                severity=result.severity,
+                score=result.anomaly_score,
+                fps=stream_fps,
+                inference_ms=result.inference_ms,
+                plc_ms=plc_ms,
+                sku=state.engine.active_sku,
+            )
+
+            ok, jpg_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if not ok:
+                continue
+            jpg_bytes = jpg_buf.tobytes()
+
+            # Persist inspection to SQLite (WAL)
+            inspection_id = state.db.log_inspection(
+                sku=state.engine.active_sku,
+                anomaly_score=result.anomaly_score,
+                is_defect=result.is_defect,
+                inference_ms=result.inference_ms,
+                plc_ms=plc_ms,
+                ocr_text=sec.ocr_text,
+                item_count=sec.item_count,
+                width_mm=sec.width_mm,
+                height_mm=sec.height_mm,
+                secondary_pass=sec.secondary_pass,
+            )
+
+            # Save defect snapshot (debounced to max 1 snapshot / 1.5s to avoid disk flood)
+            if result.is_defect and (now - state.last_defect_saved_at) >= 1.5:
+                state.last_defect_saved_at = now
+                ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+                fname = f"defect_{_safe_sku(state.engine.active_sku)}_{ts_tag}.jpg"
+                (settings.DEFECTS_DIR / fname).write_bytes(jpg_bytes)
+
+                uncertain = (
+                    settings.VLM_UNCERTAIN_LOW
+                    <= result.anomaly_score
+                    <= settings.VLM_UNCERTAIN_HIGH
+                )
+                defect_id = state.db.log_defect(
+                    inspection_id=inspection_id,
+                    sku=state.engine.active_sku,
+                    anomaly_score=result.anomaly_score,
+                    severity=result.severity,
+                    image_filename=fname,
+                    bbox=result.bbox,
+                    vlm_status="QUEUED" if uncertain else "NOT_REQUIRED",
+                )
+
+                # Fire-and-forget alert webhook
+                asyncio.create_task(
+                    state.alerts.dispatch_defect_alert(
+                        sku=state.engine.active_sku,
+                        anomaly_score=result.anomaly_score,
+                        severity=result.severity,
+                        jpeg_bytes=jpg_bytes,
+                        caption_extra=f"PLC Latency: {plc_ms:.2f}ms | Defect #{defect_id}",
+                    )
+                )
+
+                # Async VLM escalation for uncertain scores (0.45-0.75)
+                if uncertain:
+                    asyncio.create_task(
+                        escalate_to_vlm(
+                            settings=settings,
+                            frame_bgr=frame.copy(),
+                            bbox=result.bbox,
+                            sku=state.engine.active_sku,
+                            anomaly_score=result.anomaly_score,
+                            defect_id=defect_id,
+                            db_update_cb=state.db.update_vlm_result,
+                        )
+                    )
+
+            payload = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "frame_b64": base64.b64encode(jpg_bytes).decode("ascii"),
+                "sku": state.engine.active_sku,
+                "anomaly_score": result.anomaly_score,
+                "threshold": state.anomaly_threshold,
+                "critical_threshold": state.critical_threshold,
+                "is_defect": result.is_defect,
+                "severity": result.severity,
+                "bbox": result.bbox,
+                "fps": round(stream_fps, 1),
+                "inference_ms": result.inference_ms,
+                "plc_ms": plc_ms,
+                "plc_triggered": plc_triggered,
+                "runtime_backend": result.runtime_backend,
+                "calibrated": result.calibrated,
+                "secondary": {
+                    "ocr_text": sec.ocr_text,
+                    "batch_code": sec.batch_code,
+                    "expiry_date": sec.expiry_date,
+                    "ocr_pass": sec.ocr_pass,
+                    "item_count": sec.item_count,
+                    "count_pass": sec.count_pass,
+                    "width_mm": sec.width_mm,
+                    "height_mm": sec.height_mm,
+                    "dim_pass": sec.dim_pass,
+                    "secondary_pass": sec.secondary_pass,
+                },
+            }
+            await websocket.send_json(payload)
+            await asyncio.sleep(0.005)
+    except WebSocketDisconnect:
+        logger.info("HMI WebSocket client disconnected")
+    except Exception as exc:
+        logger.warning("WebSocket stream closed with error: %s", exc)

@@ -1,0 +1,24 @@
+services:
+  visionguard-edge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: visionguard-edge
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./frontend:/app/frontend:ro
+    # Uncomment on Linux edge hosts with USB camera or USB serial relay:
+    # devices:
+    #   - /dev/video0:/dev/video0
+    #   - /dev/ttyUSB0:/dev/ttyUSB0
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

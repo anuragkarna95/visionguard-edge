@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VisionGuard Edge — Industrial HMI</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body {
+      background-color: #090d14;
+      color: #e5edf7;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .panel {
+      background: linear-gradient(180deg, #111827 0%, #0d131f 100%);
+      border: 1px solid #1f2b3d;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    input[type="range"] {
+      accent-color: #38bdf8;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-sky-500/30">
+  <!-- Top Industrial HMI Header -->
+  <header class="border-b border-slate-800 bg-slate-950/90 backdrop-blur sticky top-0 z-30">
+    <div class="max-w-[1600px] mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg bg-sky-500/20 border border-sky-400/40 flex items-center justify-center font-bold text-sky-400 mono">
+          VG
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-lg font-bold tracking-tight text-white">VisionGuard Edge</h1>
+            <span class="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
+              Industrial HMI
+            </span>
+          </div>
+          <p class="text-xs text-slate-400">
+            SKU: <span id="hdrSku" class="text-slate-200 font-semibold mono">default_sku</span>
+            &nbsp;|&nbsp; Runtime: <span id="hdrRuntime" class="text-amber-300 mono">initializing</span>
+            &nbsp;|&nbsp; Camera: <span id="hdrCamera" class="text-emerald-300 mono">--</span>
+          </p>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <!-- Quick Video Source Switcher -->
+        <div class="flex items-center gap-1.5 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1">
+          <span class="text-[11px] uppercase text-slate-400 font-semibold">Source</span>
+          <input
+            id="sourceInput"
+            type="text"
+            value="0"
+            placeholder="0, rtsp://..., synthetic"
+            class="w-36 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs mono text-slate-100 focus:outline-none focus:border-sky-400"
+          />
+          <button
+            id="btnApplySource"
+            class="px-2.5 py-1 text-xs font-semibold rounded bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-600 transition"
+          >
+            Switch
+          </button>
+        </div>
+
+        <div id="wsBadge" class="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-300 text-xs font-semibold mono">
+          <span id="wsDot" class="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse"></span>
+          <span id="wsLabel">CONNECTING</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1600px] mx-auto px-4 py-4 space-y-4">
+    <!-- Primary Grid: Live Feed (8 cols) + Controls (4 cols) -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <!-- Live Inspection Viewport -->
+      <section class="lg:col-span-8 panel rounded-xl overflow-hidden flex flex-col">
+        <div class="px-4 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/60">
+          <div class="flex items-center gap-3">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-300">Live Optical Inspection</span>
+            <span id="calibratedPill" class="px-2 py-0.5 text-[11px] font-semibold rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 mono">
+              BASELINE MODE
+            </span>
+          </div>
+          <div class="flex items-center gap-4 text-xs mono">
+            <span class="text-slate-400">FPS: <strong id="metricFps" class="text-sky-300">0.0</strong></span>
+            <span class="text-slate-400">INF: <strong id="metricInf" class="text-emerald-300">0.0 ms</strong></span>
+            <span class="text-slate-400">PLC: <strong id="metricPlc" class="text-amber-300">0.00 ms</strong></span>
+          </div>
+        </div>
+
+        <div class="relative bg-black aspect-[4/3] w-full flex items-center justify-center overflow-hidden">
+          <img id="liveFeed" alt="Live Inspection Feed" class="w-full h-full object-contain" />
+          <div id="feedPlaceholder" class="absolute inset-0 flex flex-col items-center justify-center text-slate-500 text-sm mono">
+            <span>Awaiting WebSocket Video Stream (/ws/stream)...</span>
+          </div>
+
+          <!-- High-Contrast PASS / FAIL Badge -->
+          <div
+            id="verdictBadge"
+            class="absolute top-3 right-3 px-4 py-2 rounded-lg font-black text-lg tracking-wider mono shadow-lg border-2 bg-emerald-500/90 text-slate-950 border-emerald-200"
+          >
+            PASS
+          </div>
+        </div>
+
+        <!-- Anomaly Score Gauge -->
+        <div class="px-4 py-3 border-t border-slate-800 bg-slate-950/70 space-y-2">
+          <div class="flex items-center justify-between text-xs mono">
+            <span class="text-slate-400">ANOMALY SCORE</span>
+            <span id="scoreText" class="text-base font-bold text-emerald-400">0.000</span>
+          </div>
+          <div class="relative h-3 w-full bg-slate-800 rounded-full overflow-hidden">
+            <div id="scoreBar" class="h-full bg-emerald-500 transition-all duration-100" style="width: 0%"></div>
+            <div id="threshMarker" class="absolute top-0 bottom-0 w-0.5 bg-white shadow" style="left: 55%"></div>
+          </div>
+
+          <!-- Secondary Inspection Bar (OCR / Count / Dimensional Tolerance) -->
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2">
+            <div class="bg-slate-900/90 border border-slate-800 rounded-lg px-3 py-2 flex items-center justify-between">
+              <div>
+                <div class="text-[10px] uppercase tracking-wider text-slate-400">OCR Batch / Expiry</div>
+                <div id="secOcr" class="text-xs mono text-slate-200 truncate max-w-[180px]">--</div>
+              </div>
+              <span id="secOcrBadge" class="px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-500/20 text-emerald-300 mono">OK</span>
+            </div>
+
+            <div class="bg-slate-900/90 border border-slate-800 rounded-lg px-3 py-2 flex items-center justify-between">
+              <div>
+                <div class="text-[10px] uppercase tracking-wider text-slate-400">Item Count</div>
+                <div id="secCount" class="text-xs mono text-slate-200">0 pcs</div>
+              </div>
+              <span id="secCountBadge" class="px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-500/20 text-emerald-300 mono">OK</span>
+            </div>
+
+            <div class="bg-slate-900/90 border border-slate-800 rounded-lg px-3 py-2 flex items-center justify-between">
+              <div>
+                <div class="text-[10px] uppercase tracking-wider text-slate-400">Dimensions (W × H)</div>
+                <div id="secDim" class="text-xs mono text-slate-200">0.0 × 0.0 mm</div>
+              </div>
+              <span id="secDimBadge" class="px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-500/20 text-emerald-300 mono">OK</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Side Controls -->
+      <aside class="lg:col-span-4 space-y-4">
+        <!-- Defect Sensitivity Slider -->
+        <div class="panel rounded-xl p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Defect Sensitivity</h2>
+            <span id="thresholdVal" class="text-sm font-bold text-sky-400 mono">0.55</span>
+          </div>
+          <input
+            id="thresholdSlider"
+            type="range"
+            min="0.10"
+            max="0.95"
+            step="0.01"
+            value="0.55"
+            class="w-full cursor-pointer"
+          />
+          <div class="flex justify-between text-[11px] text-slate-400 mono">
+            <span>0.10 (Strict)</span>
+            <span>0.55 (Balanced)</span>
+            <span>0.95 (Lenient)</span>
+          </div>
+        </div>
+
+        <!-- PLC Rejector Control -->
+        <div class="panel rounded-xl p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">PLC Rejector Actuator</h2>
+            <span id="plcModePill" class="px-2 py-0.5 text-[11px] font-bold rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 mono">
+              SIMULATED
+            </span>
+          </div>
+          <div class="grid grid-cols-3 gap-2 text-center bg-slate-950/70 rounded-lg p-2.5 border border-slate-800">
+            <div>
+              <div class="text-[10px] text-slate-400 uppercase">Coil</div>
+              <div id="plcCoil" class="text-xs font-bold mono text-slate-200">0x01</div>
+            </div>
+            <div>
+              <div class="text-[10px] text-slate-400 uppercase">Triggers</div>
+              <div id="plcCount" class="text-xs font-bold mono text-amber-300">0</div>
+            </div>
+            <div>
+              <div class="text-[10px] text-slate-400 uppercase">Last Latency</div>
+              <div id="plcLatency" class="text-xs font-bold mono text-emerald-300">0.00 ms</div>
+            </div>
+          </div>
+          <button
+            id="btnPlcTest"
+            class="w-full py-2.5 px-4 rounded-lg font-bold text-xs uppercase tracking-wider bg-rose-600 hover:bg-rose-500 active:scale-[0.99] text-white shadow-lg shadow-rose-900/30 transition"
+          >
+            Test PLC Rejector Pulse (Coil 0x01)
+          </button>
+          <div id="plcFeedback" class="text-[11px] mono text-slate-400 min-h-[16px]"></div>
+        </div>
+
+        <!-- 1-Click Calibrate New SKU Wizard -->
+        <div class="panel rounded-xl p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Calibrate New SKU Wizard</h2>
+            <span id="calStatusPill" class="px-2 py-0.5 text-[10px] font-bold rounded bg-slate-800 text-slate-300 mono">
+              IDLE
+            </span>
+          </div>
+
+          <div class="space-y-1">
+            <label for="calSkuInput" class="text-[11px] text-slate-400 uppercase font-semibold">SKU Identifier</label>
+            <input
+              id="calSkuInput"
+              type="text"
+              value="housing_v1"
+              placeholder="e.g., bottle_cap_500ml"
+              class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs mono text-white focus:outline-none focus:border-sky-400"
+            />
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              id="btnCapture30"
+              class="py-2 px-3 rounded-lg font-bold text-xs bg-sky-600 hover:bg-sky-500 text-white transition"
+            >
+              1. Auto-Capture 30
+            </button>
+            <button
+              id="btnTrainDeploy"
+              class="py-2 px-3 rounded-lg font-bold text-xs bg-emerald-600 hover:bg-emerald-500 text-white transition"
+            >
+              2. Train &amp; Deploy
+            </button>
+          </div>
+
+          <div class="space-y-1">
+            <div class="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
+              <div id="calProgressBar" class="h-full bg-sky-400 transition-all duration-200" style="width: 0%"></div>
+            </div>
+            <div id="calMessage" class="text-[11px] mono text-slate-400">
+              Capture 30 golden normal parts, then click Train &amp; Deploy.
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- 8-Hour Shift OEE Cards -->
+    <section class="panel rounded-xl p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">8-Hour Shift OEE Telemetry</h2>
+          <p class="text-[11px] text-slate-400 mono">Shift window start: <span id="oeeStart">--</span></p>
+        </div>
+        <button
+          id="btnResetOee"
+          class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 transition"
+        >
+          Reset Shift Stats
+        </button>
+      </div>
+
+      <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Total Inspected</div>
+          <div id="oeeTotal" class="text-2xl font-black mono text-white mt-1">0</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Yield / Pass Rate</div>
+          <div id="oeePassPct" class="text-2xl font-black mono text-emerald-400 mt-1">100.0%</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Rejected Parts</div>
+          <div id="oeeRejected" class="text-2xl font-black mono text-rose-400 mt-1">0</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Avg Inference</div>
+          <div id="oeeInfMs" class="text-2xl font-black mono text-sky-400 mt-1">0.0 ms</div>
+        </div>
+        <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
+          <div class="text-[11px] uppercase text-slate-400">Avg PLC Trigger</div>
+          <div id="oeePlcMs" class="text-2xl font-black mono text-amber-400 mt-1">0.00 ms</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Defect Gallery -->
+    <section class="panel rounded-xl p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Live Defect Gallery &amp; VLM Root-Cause Log</h2>
+        <span id="defectCountLabel" class="text-xs mono text-slate-400">0 defects recorded</span>
+      </div>
+      <div id="defectGallery" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
+        <div class="col-span-full text-center py-8 text-xs mono text-slate-500">
+          No defects captured yet. Defects exceeding threshold will appear here automatically.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    let ws = null;
+    let currentThreshold = 0.55;
+    let calPollTimer = null;
+
+    function setWsState(connected) {
+      const badge = $("wsBadge");
+      const dot = $("wsDot");
+      const label = $("wsLabel");
+      if (connected) {
+        badge.className = "flex items-center gap-2 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 text-xs font-semibold mono";
+        dot.className = "w-2.5 h-2.5 rounded-full bg-emerald-400";
+        label.textContent = "LIVE STREAM";
+      } else {
+        badge.className = "flex items-center gap-2 px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-300 text-xs font-semibold mono";
+        dot.className = "w-2.5 h-2.5 rounded-full bg-rose-400 animate-pulse";
+        label.textContent = "RECONNECTING";
+      }
+    }
+
+    function connectStream() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${proto}://${location.host}/ws/stream`);
+
+      ws.onopen = () => {
+        setWsState(true);
+        $("feedPlaceholder").classList.add("hidden");
+      };
+
+      ws.onclose = () => {
+        setWsState(false);
+        setTimeout(connectStream, 1500);
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+
+      ws.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data);
+        $("liveFeed").src = `data:image/jpeg;base64,${msg.frame_b64}`;
+        $("hdrSku").textContent = msg.sku;
+        $("hdrRuntime").textContent = msg.runtime_backend;
+        $("metricFps").textContent = Number(msg.fps).toFixed(1);
+        $("metricInf").textContent = `${Number(msg.inference_ms).toFixed(1)} ms`;
+        if (msg.plc_triggered) {
+          $("metricPlc").textContent = `${Number(msg.plc_ms).toFixed(2)} ms`;
+        }
+
+        // Calibrated pill
+        const calPill = $("calibratedPill");
+        if (msg.calibrated) {
+          calPill.textContent = "CALIBRATED CORESET";
+          calPill.className = "px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 mono";
+        } else {
+          calPill.textContent = "BASELINE MODE";
+          calPill.className = "px-2 py-0.5 text-[11px] font-semibold rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 mono";
+        }
+
+        // PASS / FAIL Badge
+        const verdict = $("verdictBadge");
+        if (!msg.is_defect) {
+          verdict.textContent = "PASS";
+          verdict.className = "absolute top-3 right-3 px-4 py-2 rounded-lg font-black text-lg tracking-wider mono shadow-lg border-2 bg-emerald-500/90 text-slate-950 border-emerald-200";
+        } else if (msg.severity === "CRITICAL") {
+          verdict.textContent = "FAIL · CRITICAL";
+          verdict.className = "absolute top-3 right-3 px-4 py-2 rounded-lg font-black text-lg tracking-wider mono shadow-lg border-2 bg-rose-600/95 text-white border-rose-200";
+        } else {
+          verdict.textContent = "FAIL · DEFECT";
+          verdict.className = "absolute top-3 right-3 px-4 py-2 rounded-lg font-black text-lg tracking-wider mono shadow-lg border-2 bg-amber-500/95 text-slate-950 border-amber-200";
+        }
+
+        // Anomaly score gauge
+        const score = Number(msg.anomaly_score);
+        $("scoreText").textContent = score.toFixed(3);
+        $("scoreText").className = msg.is_defect
+          ? "text-base font-bold text-rose-400"
+          : "text-base font-bold text-emerald-400";
+        const bar = $("scoreBar");
+        bar.style.width = `${Math.min(100, Math.max(0, score * 100))}%`;
+        bar.className = msg.is_defect
+          ? "h-full bg-rose-500 transition-all duration-100"
+          : "h-full bg-emerald-500 transition-all duration-100";
+        $("threshMarker").style.left = `${Number(msg.threshold) * 100}%`;
+
+        // Secondary inspection bar
+        if (msg.secondary) {
+          const s = msg.secondary;
+          const ocrLabel = [s.batch_code, s.expiry_date].filter(Boolean).join(" · ") || s.ocr_text || "No text";
+          $("secOcr").textContent = ocrLabel;
+          setMiniBadge("secOcrBadge", s.ocr_pass);
+
+          $("secCount").textContent = `${s.item_count} pcs`;
+          setMiniBadge("secCountBadge", s.count_pass);
+
+          $("secDim").textContent = `${Number(s.width_mm).toFixed(1)} × ${Number(s.height_mm).toFixed(1)} mm`;
+          setMiniBadge("secDimBadge", s.dim_pass);
+        }
+      };
+    }
+
+    function setMiniBadge(id, pass) {
+      const el = $(id);
+      if (pass) {
+        el.textContent = "OK";
+        el.className = "px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-500/20 text-emerald-300 mono";
+      } else {
+        el.textContent = "FAIL";
+        el.className = "px-2 py-0.5 text-[10px] font-bold rounded bg-rose-500/20 text-rose-300 mono";
+      }
+    }
+
+    async function refreshStatusAndOee() {
+      try {
+        const res = await fetch("/api/status");
+        if (!res.ok) return;
+        const data = await res.json();
+
+        $("hdrCamera").textContent = data.camera.active_mode;
+        $("plcModePill").textContent = data.plc.active_mode;
+        $("plcCoil").textContent = data.plc.coil_address;
+        $("plcCount").textContent = data.plc.trigger_count;
+        $("plcLatency").textContent = `${Number(data.plc.last_trigger_ms).toFixed(2)} ms`;
+
+        if (document.activeElement !== $("thresholdSlider")) {
+          currentThreshold = data.thresholds.anomaly_threshold;
+          $("thresholdSlider").value = currentThreshold;
+          $("thresholdVal").textContent = Number(currentThreshold).toFixed(2);
+        }
+
+        const oee = data.oee;
+        $("oeeStart").textContent = oee.shift_started_at ? oee.shift_started_at.replace("T", " ").slice(0, 19) + " UTC" : "--";
+        $("oeeTotal").textContent = oee.total.toLocaleString();
+        $("oeePassPct").textContent = `${Number(oee.pass_pct).toFixed(1)}%`;
+        $("oeeRejected").textContent = oee.rejected.toLocaleString();
+        $("oeeInfMs").textContent = `${Number(oee.avg_inference_ms).toFixed(1)} ms`;
+        $("oeePlcMs").textContent = `${Number(oee.avg_plc_ms).toFixed(2)} ms`;
+      } catch (err) {
+        console.error("Status poll error:", err);
+      }
+    }
+
+    async function refreshDefects() {
+      try {
+        const res = await fetch("/api/defects?limit=12");
+        if (!res.ok) return;
+        const data = await res.json();
+        const list = data.defects || [];
+        $("defectCountLabel").textContent = `${list.length} recent defects`;
+
+        const gallery = $("defectGallery");
+        if (!list.length) {
+          gallery.innerHTML = `<div class="col-span-full text-center py-8 text-xs mono text-slate-500">No defects captured yet. Defects exceeding threshold will appear here automatically.</div>`;
+          return;
+        }
+
+        gallery.innerHTML = list.map((d) => {
+          const sevClass = d.severity === "CRITICAL"
+            ? "bg-rose-600/90 text-white"
+            : "bg-amber-500/90 text-slate-950";
+          const vlmText = d.vlm_root_cause
+            ? `<div class="text-[11px] text-sky-300 mt-1 line-clamp-2">VLM: ${d.vlm_root_cause}</div>`
+            : `<div class="text-[10px] text-slate-500 mt-1 mono">VLM: ${d.vlm_status}</div>`;
+
+          return `
+            <div class="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden flex flex-col">
+              <div class="relative aspect-[4/3] bg-black">
+                <img src="${d.image_url}" alt="Defect #${d.id}" class="w-full h-full object-cover" loading="lazy" />
+                <span class="absolute top-2 left-2 px-2 py-0.5 text-[10px] font-bold rounded mono ${sevClass}">
+                  ${d.severity} · ${Number(d.anomaly_score).toFixed(3)}
+                </span>
+              </div>
+              <div class="p-2.5 text-xs">
+                <div class="flex items-center justify-between mono">
+                  <span class="font-bold text-slate-200">${d.sku}</span>
+                  <span class="text-[10px] text-slate-400">${d.timestamp.slice(11, 19)} UTC</span>
+                </div>
+                ${vlmText}
+              </div>
+            </div>
+          `;
+        }).join("");
+      } catch (err) {
+        console.error("Defect gallery error:", err);
+      }
+    }
+
+    // --- Event Listeners ---
+    $("thresholdSlider").addEventListener("input", (e) => {
+      $("thresholdVal").textContent = Number(e.target.value).toFixed(2);
+      $("threshMarker").style.left = `${Number(e.target.value) * 100}%`;
+    });
+
+    $("thresholdSlider").addEventListener("change", async (e) => {
+      const val = parseFloat(e.target.value);
+      await fetch("/api/config/threshold", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ anomaly_threshold: val }),
+      });
+    });
+
+    $("btnApplySource").addEventListener("click", async () => {
+      const source = $("sourceInput").value.trim();
+      if (!source) return;
+      const res = await fetch("/api/config/source", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        $("hdrCamera").textContent = data.camera.active_mode;
+      }
+    });
+
+    $("btnPlcTest").addEventListener("click", async () => {
+      $("plcFeedback").textContent = "Pulsing coil 0x01...";
+      const res = await fetch("/api/plc/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const evt = data.plc_event;
+        $("plcCount").textContent = evt.trigger_count;
+        $("plcLatency").textContent = `${Number(evt.latency_ms).toFixed(2)} ms`;
+        $("plcFeedback").textContent = `OK: ${evt.mode} coil ${evt.coil_address} pulsed ${evt.pulse_ms}ms in ${evt.latency_ms}ms`;
+      } else {
+        $("plcFeedback").textContent = "ERROR: PLC trigger failed.";
+      }
+    });
+
+    $("btnCapture30").addEventListener("click", async () => {
+      const sku = $("calSkuInput").value.trim() || "default_sku";
+      $("calStatusPill").textContent = "CAPTURING";
+      $("calMessage").textContent = `Auto-capturing 30 golden frames for '${sku}'...`;
+      $("calProgressBar").style.width = "15%";
+      $("btnCapture30").disabled = true;
+
+      try {
+        const res = await fetch("/api/calibrate/capture", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sku, count: 30, interval_ms: 60 }),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          $("calStatusPill").textContent = "CAPTURED";
+          $("calProgressBar").style.width = "50%";
+          $("calMessage").textContent = `Captured ${data.captured}/${data.target} frames for '${data.sku}'. Click Train & Deploy.`;
+        } else {
+          $("calStatusPill").textContent = "ERROR";
+          $("calMessage").textContent = "Capture failed; verify camera stream.";
+        }
+      } finally {
+        $("btnCapture30").disabled = false;
+      }
+    });
+
+    $("btnTrainDeploy").addEventListener("click", async () => {
+      const sku = $("calSkuInput").value.trim() || "default_sku";
+      $("calStatusPill").textContent = "TRAINING";
+      $("calMessage").textContent = `Training PatchCore coreset for '${sku}'...`;
+
+      const res = await fetch("/api/calibrate/train", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sku }),
+      });
+
+      if (!res.ok) {
+        const err = await res.json();
+        $("calStatusPill").textContent = "ERROR";
+        $("calMessage").textContent = err.detail || "Training failed to start.";
+        return;
+      }
+
+      if (calPollTimer) clearInterval(calPollTimer);
+      calPollTimer = setInterval(async () => {
+        const stRes = await fetch("/api/calibrate/status");
+        if (!stRes.ok) return;
+        const st = await stRes.json();
+        const tr = st.training;
+        $("calStatusPill").textContent = tr.status;
+        $("calProgressBar").style.width = `${tr.progress || 0}%`;
+        $("calMessage").textContent = tr.message || "";
+        if (tr.status === "COMPLETED" || tr.status === "ERROR") {
+          clearInterval(calPollTimer);
+          calPollTimer = null;
+          refreshStatusAndOee();
+        }
+      }, 600);
+    });
+
+    $("btnResetOee").addEventListener("click", async () => {
+      await fetch("/api/oee/reset", { method: "POST" });
+      refreshStatusAndOee();
+    });
+
+    // Boot
+    connectStream();
+    refreshStatusAndOee();
+    refreshDefects();
+    setInterval(refreshStatusAndOee, 2500);
+    setInterval(refreshDefects, 3500);
+  </script>
+</body>
+</html>
