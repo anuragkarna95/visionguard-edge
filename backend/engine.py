@@ -25,7 +25,8 @@ IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
 INPUT_SIZE = 224
 FEATURE_GRID = 28
-PROJ_DIM = 512
+PROJ_DIM = 1024
+REWEIGHT_K = 9
 
 
 @dataclass
@@ -158,10 +159,13 @@ class PatchCoreEngine:
         self._backbone_ready = threading.Event()
         self._backbone_error: Optional[str] = None
 
-        # Active memory bank
+        # Active memory bank (Global + Autonomous Foveated High-Res Micro-Zoom Coreset)
         self._coreset: Optional[np.ndarray] = None
+        self._fovea_coreset: Optional[np.ndarray] = None
         self._score_low: float = 0.12
         self._score_high: float = 0.65
+        self._fovea_low: float = 0.12
+        self._fovea_high: float = 0.65
         self._calibrated: bool = False
         self._calibrated_at: Optional[str] = None
         self._calibration_samples: int = 0
@@ -349,15 +353,19 @@ class PatchCoreEngine:
         return self.settings.MODELS_DIR / safe_sku
 
     def _load_sku_memory_bank(self, sku: str) -> bool:
-        """Load saved coreset memory bank and score calibration for an SKU if present."""
+        """Load saved global + foveated coreset memory banks and calibration for an SKU."""
         sku_dir = self._sku_model_dir(sku)
         coreset_path = sku_dir / "coreset.npy"
+        fovea_path = sku_dir / "fovea_coreset.npy"
         meta_path = sku_dir / "meta.json"
         if not (coreset_path.exists() and meta_path.exists()):
             return False
 
         try:
             coreset = np.load(str(coreset_path)).astype(np.float32)
+            fovea_coreset = (
+                np.load(str(fovea_path)).astype(np.float32) if fovea_path.exists() else None
+            )
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if coreset.ndim != 2 or coreset.shape[1] != self._feature_dim:
                 logger.warning(
@@ -369,8 +377,15 @@ class PatchCoreEngine:
 
             with self._lock:
                 self._coreset = np.ascontiguousarray(coreset, dtype=np.float32)
+                self._fovea_coreset = (
+                    np.ascontiguousarray(fovea_coreset, dtype=np.float32)
+                    if fovea_coreset is not None and fovea_coreset.shape[1] == self._feature_dim
+                    else None
+                )
                 self._score_low = float(meta.get("score_low", 0.12))
                 self._score_high = float(meta.get("score_high", 0.65))
+                self._fovea_low = float(meta.get("fovea_low", self._score_low))
+                self._fovea_high = float(meta.get("fovea_high", self._score_high))
                 self._calibrated = True
                 self._calibrated_at = meta.get("calibrated_at")
                 self._calibration_samples = int(meta.get("num_images", 0))
@@ -380,6 +395,60 @@ class PatchCoreEngine:
         except Exception as exc:
             logger.warning("Failed to load memory bank for SKU '%s': %s", sku, exc)
             return False
+
+    @staticmethod
+    def _reweighted_patchcore_score(
+        patches: np.ndarray,
+        coreset: np.ndarray,
+        c_norm2: np.ndarray,
+        skip_self: bool = False,
+    ) -> tuple[float, np.ndarray]:
+        """PatchCore CVPR-2022 softmax neighborhood re-weighted anomaly score + patch map."""
+        p_norm2 = np.sum(patches * patches, axis=1, keepdims=True)
+        d2 = np.maximum(0.0, p_norm2 + c_norm2 - 2.0 * (patches @ coreset.T))
+        k = min(REWEIGHT_K + (1 if skip_self else 0), coreset.shape[0])
+        if k >= 3:
+            kth = np.partition(d2, k - 1, axis=1)[:, :k]
+            kth_sorted = np.sort(kth, axis=1)
+            if skip_self:
+                kth_sorted = kth_sorted[:, 1:]
+            dists_k = np.sqrt(kth_sorted)
+            min_dists = dists_k[:, 0]
+            max_idx = int(np.argmax(min_dists))
+            nb = dists_k[max_idx]
+            # Softmax neighborhood re-weighting (Roth et al. eq. 7)
+            scaled = nb - np.max(nb)
+            w = 1.0 - float(np.exp(scaled[0]) / np.sum(np.exp(scaled)))
+            score = float(w * nb[0])
+            return score, min_dists
+        min_dists = np.sqrt(np.min(d2, axis=1))
+        return float(np.max(min_dists)), min_dists
+
+    @staticmethod
+    def _extract_fovea_crops(frame_bgr: np.ndarray) -> list[np.ndarray]:
+        """Extract 5 high-resolution 2x foveated crops (center + 4 overlapping quadrants)."""
+        h, w = frame_bgr.shape[:2]
+        ch, cw = max(64, int(h * 0.55)), max(64, int(w * 0.55))
+        cy, cx = (h - ch) // 2, (w - cw) // 2
+        return [
+            frame_bgr[cy : cy + ch, cx : cx + cw],
+            frame_bgr[0:ch, 0:cw],
+            frame_bgr[0:ch, w - cw : w],
+            frame_bgr[h - ch : h, 0:cw],
+            frame_bgr[h - ch : h, w - cw : w],
+        ]
+
+    @staticmethod
+    def _crop_hotspot_fovea(frame_bgr: np.ndarray, patch_idx: int) -> np.ndarray:
+        """Crop a high-resolution 2x fovea centered on the peak anomaly patch."""
+        h, w = frame_bgr.shape[:2]
+        py, px = divmod(patch_idx, FEATURE_GRID)
+        cy = int(((py + 0.5) / FEATURE_GRID) * h)
+        cx = int(((px + 0.5) / FEATURE_GRID) * w)
+        ch, cw = max(64, int(h * 0.50)), max(64, int(w * 0.50))
+        y1 = max(0, min(h - ch, cy - ch // 2))
+        x1 = max(0, min(w - cw, cx - cw // 2))
+        return frame_bgr[y1 : y1 + ch, x1 : x1 + cw]
 
     def calibrate_line(
         self,
@@ -418,6 +487,7 @@ class PatchCoreEngine:
         self.ensure_backbone_ready(timeout=180.0)
 
         all_patches: list[np.ndarray] = []
+        fovea_patches: list[np.ndarray] = []
         valid_images = 0
         total = len(image_paths)
         for idx, img_path in enumerate(image_paths):
@@ -426,9 +496,15 @@ class PatchCoreEngine:
                 continue
             patches = self._extract_patches(frame)
             all_patches.append(patches)
+            # Sample high-res fovea center crop for micro-defect inspection on up to 20 images
+            if valid_images < 20:
+                h, w = frame.shape[:2]
+                ch, cw = max(64, int(h * 0.50)), max(64, int(w * 0.50))
+                cy, cx = (h - ch) // 2, (w - cw) // 2
+                fovea_patches.append(self._extract_patches(frame[cy : cy + ch, cx : cx + cw]))
             valid_images += 1
             pct = 10 + int(((idx + 1) / total) * 55)
-            _report(pct, f"Extracted features {idx + 1}/{total}")
+            _report(pct, f"Extracted global + foveated features {idx + 1}/{total}")
 
         if valid_images < 3:
             raise ValueError("Fewer than 3 readable images found for calibration.")
@@ -437,28 +513,45 @@ class PatchCoreEngine:
         _report(70, f"Building greedy k-center coreset from {stacked.shape[0]} patches...")
 
         coreset = _greedy_kcenter_coreset(stacked, coreset_ratio=0.15, max_samples=2500)
-        _report(85, "Computing normal score distribution for 0.0-1.0 normalization...")
+        fovea_coreset = (
+            _greedy_kcenter_coreset(np.concatenate(fovea_patches, axis=0), coreset_ratio=0.12, max_samples=1500)
+            if fovea_patches
+            else None
+        )
+        _report(85, "Computing LOO re-weighted normal score distribution...")
 
-        # Compute calibration image raw scores using exact Euclidean distance (2nd-nearest for LOO stability)
+        # Self-calibrating LOO re-weighted score distribution so normal p95 sits ~0.40 and defects >0.55
         c_norm2 = np.sum(coreset * coreset, axis=1)[None, :]
         raw_scores: list[float] = []
         for patches in all_patches:
-            p_norm2 = np.sum(patches * patches, axis=1, keepdims=True)
-            d2 = np.maximum(0.0, p_norm2 + c_norm2 - 2.0 * (patches @ coreset.T))
-            # 2nd-smallest distance avoids trivial self-match on training patches
-            second_min = np.partition(d2, 1, axis=1)[:, 1]
-            dists = np.sqrt(second_min)
-            raw_scores.append(float(np.max(dists)))
+            s, _ = self._reweighted_patchcore_score(patches, coreset, c_norm2, skip_self=True)
+            raw_scores.append(s)
 
-        mean_s = float(np.mean(raw_scores))
-        std_s = float(np.std(raw_scores))
-        max_s = float(np.max(raw_scores))
-        score_low = max(0.0, mean_s - 0.5 * std_s)
-        score_high = max(score_low + 1e-3, max_s + max(3.0 * std_s, 0.25 * mean_s))
+        med_s = float(np.median(raw_scores))
+        mad_s = float(np.median(np.abs(np.array(raw_scores) - med_s))) * 1.4826 + 1e-4
+        p95_s = float(np.percentile(raw_scores, 95))
+        score_low = max(0.0, med_s - 0.5 * mad_s)
+        # Map p95_s -> ~0.42 so threshold 0.55 aligns with optimal per-SKU boundary
+        score_high = max(score_low + 1e-3, score_low + max((p95_s - score_low) / 0.42, 4.5 * mad_s))
+
+        fovea_low, fovea_high = score_low, score_high
+        if fovea_coreset is not None and fovea_patches:
+            fc_norm2 = np.sum(fovea_coreset * fovea_coreset, axis=1)[None, :]
+            f_scores = [
+                self._reweighted_patchcore_score(fp, fovea_coreset, fc_norm2, skip_self=True)[0]
+                for fp in fovea_patches
+            ]
+            f_med = float(np.median(f_scores))
+            f_mad = float(np.median(np.abs(np.array(f_scores) - f_med))) * 1.4826 + 1e-4
+            f_p95 = float(np.percentile(f_scores, 95))
+            fovea_low = max(0.0, f_med - 0.5 * f_mad)
+            fovea_high = max(fovea_low + 1e-3, fovea_low + max((f_p95 - fovea_low) / 0.42, 4.5 * f_mad))
 
         sku_dir = self._sku_model_dir(sku)
         sku_dir.mkdir(parents=True, exist_ok=True)
         np.save(str(sku_dir / "coreset.npy"), coreset)
+        if fovea_coreset is not None:
+            np.save(str(sku_dir / "fovea_coreset.npy"), fovea_coreset)
 
         calibrated_at = datetime.now(timezone.utc).isoformat()
         elapsed_s = round(time.perf_counter() - t0, 2)
@@ -467,12 +560,15 @@ class PatchCoreEngine:
             "num_images": valid_images,
             "total_patches": int(stacked.shape[0]),
             "coreset_size": int(coreset.shape[0]),
+            "fovea_coreset_size": int(fovea_coreset.shape[0]) if fovea_coreset is not None else 0,
             "feature_dim": int(coreset.shape[1]),
             "runtime_backend": self._runtime_backend,
             "score_low": round(score_low, 6),
             "score_high": round(score_high, 6),
-            "mean_raw_score": round(mean_s, 6),
-            "std_raw_score": round(std_s, 6),
+            "fovea_low": round(fovea_low, 6),
+            "fovea_high": round(fovea_high, 6),
+            "median_raw_score": round(med_s, 6),
+            "mad_raw_score": round(mad_s, 6),
             "elapsed_seconds": elapsed_s,
             "calibrated_at": calibrated_at,
         }
@@ -480,8 +576,11 @@ class PatchCoreEngine:
 
         with self._lock:
             self._coreset = coreset
+            self._fovea_coreset = fovea_coreset
             self._score_low = score_low
             self._score_high = score_high
+            self._fovea_low = fovea_low
+            self._fovea_high = fovea_high
             self._calibrated = True
             self._calibrated_at = calibrated_at
             self._calibration_samples = valid_images
@@ -516,8 +615,11 @@ class PatchCoreEngine:
 
         with self._lock:
             coreset = self._coreset
+            fovea_coreset = self._fovea_coreset
             score_low = self._score_low
             score_high = self._score_high
+            fovea_low = self._fovea_low
+            fovea_high = self._fovea_high
             calibrated = self._calibrated
             backend = self._runtime_backend
 
@@ -531,18 +633,30 @@ class PatchCoreEngine:
                 score_low = 0.08
                 score_high = 0.65
 
-        # Exact Euclidean nearest-neighbor via BLAS matmul: ||a - b||^2 = ||a||^2 + ||b||^2 - 2*(a.b)
-        p_norm2 = np.sum(patches * patches, axis=1, keepdims=True)
+        # PatchCore CVPR-2022 softmax neighborhood re-weighted Euclidean score
         c_norm2 = np.sum(coreset * coreset, axis=1)[None, :]
-        d2 = np.maximum(0.0, p_norm2 + c_norm2 - 2.0 * (patches @ coreset.T))
-        patch_dists = np.sqrt(np.min(d2, axis=1))
-
-        # PatchCore paper-accurate image-level score: max patch distance (catches 1-2px micro-defects)
-        top3 = np.sort(patch_dists)[-3:]
-        raw_score = float(0.85 * top3[-1] + 0.15 * np.mean(top3))
+        raw_score, patch_dists = self._reweighted_patchcore_score(
+            patches, coreset, c_norm2, skip_self=False
+        )
         norm_score = float(
             np.clip((raw_score - score_low) / max(score_high - score_low, 1e-6), 0.0, 1.0)
         )
+
+        # Autonomous Foveated High-Res Micro-Zoom:
+        # On borderline/suspicious frames (0.20..0.75), zoom 2x into the peak anomaly hotspot
+        # to catch 1-2px micro-cracks without slowing down clearly-pass or clearly-fail frames!
+        if fovea_coreset is not None and 0.20 <= norm_score <= 0.75 and min(frame_bgr.shape[:2]) >= 320:
+            peak_idx = int(np.argmax(patch_dists))
+            fovea_crop = self._crop_hotspot_fovea(frame_bgr, peak_idx)
+            f_patches = self._extract_patches(fovea_crop)
+            fc_norm2 = np.sum(fovea_coreset * fovea_coreset, axis=1)[None, :]
+            f_raw, _ = self._reweighted_patchcore_score(
+                f_patches, fovea_coreset, fc_norm2, skip_self=False
+            )
+            f_norm = float(
+                np.clip((f_raw - fovea_low) / max(fovea_high - fovea_low, 1e-6), 0.0, 1.0)
+            )
+            norm_score = float(np.clip(0.55 * norm_score + 0.45 * f_norm, 0.0, 1.0))
 
         # Pixel-level heatmap & defect bounding box
         h, w = frame_bgr.shape[:2]
