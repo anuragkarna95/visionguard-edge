@@ -210,8 +210,19 @@ class AutonomousSupervisor:
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._stop_event.clear()
-            self._task = asyncio.create_task(self._loop(), name="autonomous-supervisor")
+            self._task = asyncio.create_task(self._resilient_runner(), name="autonomous-supervisor")
             logger.info("AutonomousSupervisor started (enabled=%s)", self.enabled)
+
+    async def _resilient_runner(self) -> None:
+        """Auto-restarting watchdog wrapper so no transient exception can ever stall inspection."""
+        while not self._stop_event.is_set():
+            try:
+                await self._loop()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("AutonomousSupervisor loop crashed (%s); auto-restarting in 0.5s", exc)
+                await asyncio.sleep(0.5)
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -383,40 +394,47 @@ class AutonomousSupervisor:
         self.phase = "MONITORING"
 
         while not self._stop_event.is_set():
-            if not self.enabled:
-                self.phase = "PAUSED"
-                await asyncio.sleep(0.15)
-                continue
+            try:
+                if not self.enabled:
+                    self.phase = "PAUSED"
+                    await asyncio.sleep(0.15)
+                    continue
 
-            # One-time autonomous calibration on boot once backbone is ready
-            if (
-                self.settings.AUTO_CALIBRATE_ON_BOOT
-                and not self._boot_cal_attempted
-                and not self.engine.status()["calibrated"]
-                and self.engine.status()["backbone_ready"]
-            ):
-                self._boot_cal_attempted = True
-                await self._run_auto_calibration(reason="zero-touch boot calibration")
-                continue
+                # One-time autonomous calibration on boot once backbone is ready
+                if (
+                    self.settings.AUTO_CALIBRATE_ON_BOOT
+                    and not self._boot_cal_attempted
+                    and not self.engine.status()["calibrated"]
+                    and self.engine.status()["backbone_ready"]
+                ):
+                    self._boot_cal_attempted = True
+                    await self._run_auto_calibration(reason="zero-touch boot calibration")
+                    continue
 
-            frame, fid = self.grabber.get_latest_frame()
-            if frame is None or fid == last_fid:
-                await asyncio.sleep(0.01)
-                continue
-            last_fid = fid
+                frame, fid = self.grabber.get_latest_frame()
+                if frame is None or fid == last_fid:
+                    await asyncio.sleep(0.01)
+                    continue
+                last_fid = fid
 
-            if not self.presence_gate.should_inspect(frame, self.part_gating_enabled):
-                await asyncio.sleep(0.01)
-                continue
+                if not self.presence_gate.should_inspect(frame, self.part_gating_enabled):
+                    await asyncio.sleep(0.01)
+                    continue
 
-            thresh, crit = self._get_thresholds()
-            result = await asyncio.to_thread(
-                self.engine.inspect_frame,
-                frame,
-                thresh,
-                crit,
-                True,
-            )
+                thresh, crit = self._get_thresholds()
+                result = await asyncio.to_thread(
+                    self.engine.inspect_frame,
+                    frame,
+                    thresh,
+                    crit,
+                    True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Autonomous loop recovered from transient error: %s", exc)
+                await asyncio.sleep(0.2)
+                continue
             sec = await asyncio.to_thread(self.secondary.inspect, frame)
 
             # Multimodal Audio + Linear Kalman Sensor Fusion
