@@ -39,6 +39,48 @@ def _safe_sku(sku: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-]", "_", sku).strip("_") or "default_sku"
 
 
+class PartPresenceGate:
+    """Sub-millisecond motion/presence gate that skips redundant inference on empty/static belts."""
+
+    def __init__(self, motion_threshold: float = 2.5, heartbeat_s: float = 2.0) -> None:
+        self.motion_threshold = float(motion_threshold)
+        self.heartbeat_s = float(heartbeat_s)
+        self._prev_small: Optional[np.ndarray] = None
+        self._last_trigger_t: float = 0.0
+        self.frames_seen: int = 0
+        self.frames_skipped: int = 0
+
+    def should_inspect(self, frame_bgr: np.ndarray, enabled: bool) -> bool:
+        self.frames_seen += 1
+        if not enabled:
+            return True
+
+        small = cv2.resize(
+            cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY),
+            (160, 120),
+            interpolation=cv2.INTER_AREA,
+        )
+        now = time.perf_counter()
+        if self._prev_small is None:
+            self._prev_small = small
+            self._last_trigger_t = now
+            return True
+
+        diff = float(np.mean(cv2.absdiff(small, self._prev_small)))
+        self._prev_small = small
+        if diff >= self.motion_threshold or (now - self._last_trigger_t) >= self.heartbeat_s:
+            self._last_trigger_t = now
+            return True
+
+        self.frames_skipped += 1
+        return False
+
+    def compute_saved_pct(self) -> float:
+        if self.frames_seen == 0:
+            return 0.0
+        return round((self.frames_skipped / self.frames_seen) * 100.0, 1)
+
+
 def _draw_hud(
     frame_bgr: np.ndarray,
     *,
@@ -136,6 +178,11 @@ class AutonomousSupervisor:
         self.conformal = conformal or AdaptiveConformalCalibrator()
         self.cost_controller = cost_controller or CostOptimalController()
         self.rsi_manager = rsi_manager or RSIEvolutionManager(db_log_cb=db.log_rsi_generation)
+        self.part_gating_enabled: bool = settings.PART_GATING_ENABLED
+        self.presence_gate = PartPresenceGate(
+            motion_threshold=settings.PART_MOTION_THRESHOLD,
+            heartbeat_s=settings.PART_HEARTBEAT_SECONDS,
+        )
 
         self.enabled: bool = settings.AUTONOMOUS_ENABLED
         self.phase: str = "INITIALIZING"
@@ -357,6 +404,10 @@ class AutonomousSupervisor:
                 await asyncio.sleep(0.01)
                 continue
             last_fid = fid
+
+            if not self.presence_gate.should_inspect(frame, self.part_gating_enabled):
+                await asyncio.sleep(0.01)
+                continue
 
             thresh, crit = self._get_thresholds()
             result = await asyncio.to_thread(
@@ -590,5 +641,7 @@ class AutonomousSupervisor:
             "sla_breaches": self.sla_breaches,
             "auto_calibrations": self.auto_calibrations,
             "drift_recoveries": self.drift_recoveries,
+            "part_gating_enabled": self.part_gating_enabled,
+            "compute_saved_pct": self.presence_gate.compute_saved_pct(),
             "recent_events": self.db.get_autonomous_events(limit=8),
         }

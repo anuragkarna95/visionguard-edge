@@ -91,6 +91,9 @@ class Settings(BaseSettings):
     DRIFT_REJECT_CEILING: float = Field(default=0.45, ge=0.15, le=0.90)
     DRIFT_COOLDOWN_SECONDS: float = 45.0
     LATENCY_SLA_MS: float = 35.0
+    PART_GATING_ENABLED: bool = False
+    PART_MOTION_THRESHOLD: float = 2.5
+    PART_HEARTBEAT_SECONDS: float = 2.0
 
     # Audio & Multimodal Kalman Sensor Fusion
     AUDIO_ENABLED: bool = True

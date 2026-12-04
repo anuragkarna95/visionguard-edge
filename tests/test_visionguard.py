@@ -154,3 +154,20 @@ def test_grounded_copilot_and_prometheus_metrics() -> None:
     prom = format_prometheus_metrics(snap)
     assert "visionguard_inspections_total 100" in prom
     assert "visionguard_causal_lag_seconds 1.500" in prom
+
+
+def test_part_presence_gate_skips_static_belt() -> None:
+    from backend.autonomous import PartPresenceGate
+
+    gate = PartPresenceGate(motion_threshold=3.0, heartbeat_s=10.0)
+    empty_belt = np.full((240, 320, 3), 30, dtype=np.uint8)
+    part_frame = empty_belt.copy()
+    part_frame[60:180, 90:230] = 200
+
+    # First frame triggers, next 9 static frames are skipped
+    assert gate.should_inspect(empty_belt, enabled=True) is True
+    skipped = sum(not gate.should_inspect(empty_belt, enabled=True) for _ in range(9))
+    assert skipped == 9
+    # New part entering frame triggers immediately
+    assert gate.should_inspect(part_frame, enabled=True) is True
+    assert gate.compute_saved_pct() >= 80.0

@@ -502,6 +502,16 @@ async def api_autonomous_toggle(payload: AutonomousToggleRequest) -> dict[str, A
     return {"ok": True, "autonomous": state.supervisor.status()}
 
 
+@app.post("/api/config/gating")
+async def api_toggle_part_gating(payload: AutonomousToggleRequest) -> dict[str, Any]:
+    state.supervisor.part_gating_enabled = bool(payload.enabled)
+    return {
+        "ok": True,
+        "part_gating_enabled": state.supervisor.part_gating_enabled,
+        "compute_saved_pct": state.supervisor.presence_gate.compute_saved_pct(),
+    }
+
+
 @app.post("/api/autonomous/recalibrate")
 async def api_autonomous_recalibrate() -> dict[str, Any]:
     asyncio.create_task(state.supervisor._run_auto_calibration(reason="manual API trigger"))
