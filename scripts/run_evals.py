@@ -34,10 +34,9 @@ from backend.audio_fusion import MultimodalKalmanFusion
 from backend.autonomous import AutonomousSupervisor
 from backend.causal_conformal import (
     AdaptiveConformalCalibrator,
-    CostOptimalController,
     TransportLagCausalEngine,
 )
-from backend.config import Settings, settings
+from backend.config import settings
 from backend.database import InspectionDatabase
 from backend.engine import PatchCoreEngine, SecondaryInspector
 from backend.plc_trigger import PLCController

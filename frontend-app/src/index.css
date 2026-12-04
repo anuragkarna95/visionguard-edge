@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer utilities {
+  .liquid-glass {
+    @apply backdrop-blur-2xl bg-white/[0.07] border border-white/[0.14] shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_20px_50px_rgba(0,0,0,0.45)];
+  }
+  .liquid-glass-strong {
+    @apply backdrop-blur-3xl bg-white/[0.11] border border-white/[0.18] shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_24px_60px_rgba(0,0,0,0.55)];
+  }
+  .perspective-1200 {
+    perspective: 1200px;
+    transform-style: preserve-3d;
+  }
+}
+
+body {
+  background-color: #05070d;
+  background-image:
+    radial-gradient(circle at 15% 18%, rgba(56, 189, 248, 0.16), transparent 36%),
+    radial-gradient(circle at 82% 20%, rgba(168, 85, 247, 0.16), transparent 38%),
+    radial-gradient(circle at 50% 88%, rgba(244, 63, 94, 0.12), transparent 42%);
+  background-attachment: fixed;
+}
+
+input[type="range"] {
+  accent-color: #38bdf8;
+}

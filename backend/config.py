@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Application
     APP_NAME: str = "VisionGuard Edge"
     ACTIVE_SKU: str = "default_sku"
+    OPERATION_MODE: Literal["SHADOW", "ACTIVE"] = "SHADOW"
 
     # Paths
     DATA_DIR: Path = Field(default=BASE_DIR / "data")
@@ -33,7 +34,11 @@ class Settings(BaseSettings):
     ACTIVE_LEARNING_DIR: Path = Field(default=BASE_DIR / "data" / "active_learning")
     EVALS_DIR: Path = Field(default=BASE_DIR / "data" / "evals")
     FRONTEND_DIR: Path = Field(default=BASE_DIR / "frontend")
+    FRONTEND_APP_DIST: Path = Field(default=BASE_DIR / "frontend-app" / "dist")
     DB_PATH: Path = Field(default=BASE_DIR / "data" / "visionguard.db")
+    AUDIT_LOG_PATH: Path = Field(default=BASE_DIR / "data" / "agent_audit.jsonl")
+    KILL_SWITCH_PATH: Path = Field(default=BASE_DIR / "data" / "KILL_SWITCH")
+    CHECKPOINT_DB_PATH: Path = Field(default=BASE_DIR / "data" / "langgraph_checkpoints.db")
 
     # Video / Camera
     VIDEO_SOURCE: str = "0"
@@ -65,8 +70,14 @@ class Settings(BaseSettings):
     MODBUS_UNIT_ID: int = 1
     PLC_COIL_ADDRESS: int = 1
     PLC_PULSE_MS: int = Field(default=50, ge=5, le=2000)
+    PLC_COOLDOWN_MS: int = Field(default=500, ge=500, le=60000)
     SERIAL_PORT: str = "/dev/ttyUSB0"
     SERIAL_BAUDRATE: int = 9600
+
+    # OpenAI-Compatible Control Plane LLM (works with Gemini, Ollama, OpenRouter, vLLM, OpenAI)
+    LLM_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    LLM_API_KEY: str = ""
+    LLM_MODEL: str = "gemini-2.5-flash"
 
     # VLM Escalation (OpenAI-compatible Gemini / Ollama)
     GEMINI_API_KEY: str = ""

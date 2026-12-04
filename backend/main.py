@@ -35,9 +35,16 @@ from backend.causal_conformal import (
 from backend.config import settings
 from backend.copilot import GroundedPlantCopilot, format_prometheus_metrics
 from backend.database import InspectionDatabase
-from backend.engine import PatchCoreEngine, SecondaryInspector
+from backend.engine import PatchCoreEngine, SecondaryInspector, VisionGuardEngine
+from backend.hydrogen_agent import HydrogenControlPlane
 from backend.plc_trigger import PLCController
 from backend.rsi_engine import RSIEvolutionManager
+from backend.security import (
+    HashChainedAuditLog,
+    HysteresisMonitor,
+    InvariantVerifier,
+    KillSwitch,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -301,6 +308,45 @@ class CopilotQuestionRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=500)
 
 
+class AbsorbFramesRequest(BaseModel):
+    sku: str = Field(default="default_sku", min_length=1, max_length=64)
+    count: int = Field(default=10, ge=1, le=60)
+    interval_ms: int = Field(default=60, ge=20, le=500)
+
+
+class AgentCommandRequest(BaseModel):
+    command: str = Field(..., min_length=1, max_length=1000)
+    actor: str = Field(default="operator", max_length=64)
+
+
+class AgentApproveRequest(BaseModel):
+    thread_id: str = Field(..., min_length=1)
+    proposal_hash: str = Field(..., min_length=16)
+    approved: bool = True
+    operator: str = Field(default="operator", max_length=64)
+
+
+class KillSwitchRequest(BaseModel):
+    active: bool
+    reason: str = Field(default="Operator HMI toggle", max_length=200)
+
+
+class LLMConfigRequest(BaseModel):
+    base_url: str = Field(default="", max_length=300)
+    api_key: str = Field(default="", max_length=300)
+    model: str = Field(default="gemini-2.5-flash", max_length=120)
+
+
+class ClientQuoteRequest(BaseModel):
+    customer_name: str = Field(..., min_length=2, max_length=120)
+    plant_location: str = Field(default="Noida Sector 63, NCR", min_length=2, max_length=120)
+    line_speed_ppm: float = Field(default=70.0, ge=5.0, le=600.0)
+    current_scrap_pct: float = Field(default=1.5, ge=0.05, le=25.0)
+    unit_cost_inr: float = Field(default=18.0, ge=0.5, le=50000.0)
+    station_price_inr: float = Field(default=450000.0, ge=50000.0, le=5000000.0)
+    shifts_per_day: int = Field(default=2, ge=1, le=3)
+
+
 # --- Runtime App State ---
 class AppState:
     db: InspectionDatabase
@@ -316,9 +362,15 @@ class AppState:
     cost_controller: CostOptimalController
     rsi_manager: RSIEvolutionManager
     copilot: GroundedPlantCopilot
+    verifier: InvariantVerifier
+    audit_log: HashChainedAuditLog
+    kill_switch: KillSwitch
+    hysteresis: HysteresisMonitor
+    hydrogen: HydrogenControlPlane
     supervisor: AutonomousSupervisor
     anomaly_threshold: float
     critical_threshold: float
+    plc_cooldown_ms: int = 500
     eval_running: bool = False
     calibration_capture_progress: dict[str, Any] = {
         "capturing": False,
@@ -336,10 +388,11 @@ async def lifespan(_app: FastAPI):
     settings.ensure_directories()
     state.anomaly_threshold = settings.ANOMALY_THRESHOLD
     state.critical_threshold = settings.CRITICAL_THRESHOLD
+    state.plc_cooldown_ms = settings.PLC_COOLDOWN_MS
     state.db = InspectionDatabase(settings.DB_PATH)
     state.plc = PLCController(settings)
     state.alerts = AlertDispatcher(settings)
-    state.engine = PatchCoreEngine(settings, lazy_backbone=True)
+    state.engine = VisionGuardEngine(settings, lazy_backbone=True)
     state.secondary = SecondaryInspector(settings)
     state.grabber = FrameGrabber(
         source=settings.VIDEO_SOURCE,
@@ -361,6 +414,69 @@ async def lifespan(_app: FastAPI):
     state.cost_controller = CostOptimalController()
     state.rsi_manager = RSIEvolutionManager(db_log_cb=state.db.log_rsi_generation)
     state.copilot = GroundedPlantCopilot()
+    state.verifier = InvariantVerifier()
+    state.audit_log = HashChainedAuditLog(settings.AUDIT_LOG_PATH)
+    state.kill_switch = KillSwitch(settings.KILL_SWITCH_PATH)
+    state.hysteresis = HysteresisMonitor(consecutive_required=3)
+
+    def _get_mutable_config() -> dict[str, Any]:
+        return {
+            "anomaly_threshold": round(state.anomaly_threshold, 4),
+            "critical_threshold": round(state.critical_threshold, 4),
+            "plc_cooldown_ms": int(state.plc_cooldown_ms),
+            "active_sku": state.engine.active_sku,
+        }
+
+    def _apply_agent_mutation(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "GUARD_THRESHOLD":
+            state.anomaly_threshold = round(float(params["threshold"]), 4)
+            return {"anomaly_threshold": state.anomaly_threshold}
+        if action == "GUARD_PLC_COOLDOWN":
+            state.plc_cooldown_ms = int(params["cooldown_ms"])
+            return {"plc_cooldown_ms": state.plc_cooldown_ms}
+        if action == "ABSORB":
+            sku = _safe_sku(str(params.get("sku", state.engine.active_sku)))
+            count = int(params.get("count", 10))
+            frames: list[np.ndarray] = []
+            last_fid = -1
+            deadline = time.perf_counter() + 4.0
+            while len(frames) < count and time.perf_counter() < deadline:
+                fr, fid = state.grabber.get_latest_frame()
+                if fr is not None and fid != last_fid:
+                    last_fid = fid
+                    frames.append(fr)
+                time.sleep(0.03)
+            if not frames:
+                fr, _ = state.grabber.get_latest_frame()
+                if fr is not None:
+                    frames.append(fr)
+            return state.engine.absorb_normal_frames(sku=sku, frames_bgr=frames)
+        raise ValueError(f"Unsupported agent action: {action}")
+
+    def _get_telemetry_for_agent() -> dict[str, Any]:
+        return {
+            "config": _get_mutable_config(),
+            "oee": state.db.get_shift_oee(hours=8),
+            "kalman": state.kalman_fusion.status(),
+            "causal": state.causal_engine.status(),
+            "economics": state.cost_controller.status(),
+            "contcore": state.engine.contcore.status(),
+            "kill_switch": state.kill_switch.status(),
+        }
+
+    state.hydrogen = HydrogenControlPlane(
+        checkpoint_db=settings.CHECKPOINT_DB_PATH,
+        audit_log=state.audit_log,
+        kill_switch=state.kill_switch,
+        verifier=state.verifier,
+        hysteresis=state.hysteresis,
+        get_config_state=_get_mutable_config,
+        apply_mutation=_apply_agent_mutation,
+        get_telemetry_summary=_get_telemetry_for_agent,
+        llm_base_url=settings.LLM_BASE_URL,
+        llm_api_key=settings.LLM_API_KEY or settings.GEMINI_API_KEY or settings.OLLAMA_API_KEY,
+        llm_model=settings.LLM_MODEL,
+    )
     state.supervisor = AutonomousSupervisor(
         settings=settings,
         grabber=state.grabber,
@@ -382,6 +498,7 @@ async def lifespan(_app: FastAPI):
     logger.info("VisionGuard Edge started on http://0.0.0.0:8000 (Autonomous=%s)", settings.AUTONOMOUS_ENABLED)
     yield
     await state.supervisor.stop()
+    state.hydrogen.close()
     state.audio_grabber.stop()
     state.grabber.stop()
     state.plc.close()
@@ -403,6 +520,19 @@ app.mount(
     StaticFiles(directory=str(settings.DEFECTS_DIR)),
     name="defects_static",
 )
+QUOTES_DIR = Path(__file__).resolve().parent.parent / "releases" / "quotes"
+QUOTES_DIR.mkdir(parents=True, exist_ok=True)
+app.mount(
+    "/releases/quotes",
+    StaticFiles(directory=str(QUOTES_DIR)),
+    name="commercial_quotes",
+)
+if (settings.FRONTEND_APP_DIST / "assets").is_dir():
+    app.mount(
+        "/assets",
+        StaticFiles(directory=str(settings.FRONTEND_APP_DIST / "assets")),
+        name="frontend_app_assets",
+    )
 
 
 def _safe_sku(sku: str) -> str:
@@ -460,6 +590,9 @@ def _draw_hud(
 
 @app.get("/")
 async def serve_dashboard() -> FileResponse:
+    spa_index = settings.FRONTEND_APP_DIST / "index.html"
+    if spa_index.exists():
+        return FileResponse(str(spa_index))
     index_path = settings.FRONTEND_DIR / "index.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="Frontend index.html not found")
@@ -475,6 +608,7 @@ async def api_status() -> dict[str, Any]:
         "thresholds": {
             "anomaly_threshold": state.anomaly_threshold,
             "critical_threshold": state.critical_threshold,
+            "plc_cooldown_ms": state.plc_cooldown_ms,
             "vlm_uncertain_low": settings.VLM_UNCERTAIN_LOW,
             "vlm_uncertain_high": settings.VLM_UNCERTAIN_HIGH,
         },
@@ -486,6 +620,13 @@ async def api_status() -> dict[str, Any]:
         "rsi": state.rsi_manager.status(),
         "engine": state.engine.status(),
         "plc": state.plc.status(),
+        "security": {
+            "kill_switch": state.kill_switch.status(),
+            "invariants": state.verifier.status(),
+            "hysteresis": state.hysteresis.status(),
+            "llm": state.hydrogen.llm_status(),
+            "pending_decisions": len(state.hydrogen.pending_decisions()),
+        },
         "autonomous": state.supervisor.status(),
         "oee": state.db.get_shift_oee(hours=8),
     }
@@ -711,6 +852,232 @@ async def api_calibrate_train(payload: CalibrateTrainRequest) -> dict[str, Any]:
         "started": True,
         "sku": sku,
         "status": state.engine.calibration_state,
+    }
+
+
+@app.post("/api/calibrate/absorb")
+async def api_calibrate_absorb(payload: AbsorbFramesRequest) -> dict[str, Any]:
+    """Incrementally absorb verified normal frames into O(1) ContCore without full retraining."""
+    sku = _safe_sku(payload.sku)
+    frames: list[np.ndarray] = []
+    last_fid = -1
+    interval_s = payload.interval_ms / 1000.0
+    deadline = time.perf_counter() + max(5.0, payload.count * interval_s * 3.0)
+
+    while len(frames) < payload.count and time.perf_counter() < deadline:
+        fr, fid = state.grabber.get_latest_frame()
+        if fr is not None and fid != last_fid:
+            last_fid = fid
+            frames.append(fr)
+        await asyncio.sleep(interval_s)
+
+    if not frames:
+        raise HTTPException(status_code=503, detail="No camera frames available for absorption.")
+
+    result = await asyncio.to_thread(state.engine.absorb_normal_frames, sku, frames)
+    state.audit_log.append(
+        event_type="CONTCORE_ABSORB",
+        actor="operator",
+        action="ABSORB",
+        status="APPLIED",
+        payload=result,
+    )
+    return {"ok": True, "absorbed_frames": len(frames), "contcore": result}
+
+
+@app.post("/api/agent/command")
+async def api_agent_command(payload: AgentCommandRequest) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        state.hydrogen.submit_command,
+        payload.command,
+        payload.actor,
+    )
+
+
+@app.post("/api/agent/approve")
+async def api_agent_approve(payload: AgentApproveRequest) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        state.hydrogen.approve_decision,
+        thread_id=payload.thread_id,
+        proposal_hash=payload.proposal_hash,
+        approved=payload.approved,
+        operator=payload.operator,
+    )
+
+
+@app.get("/api/agent/pending")
+async def api_agent_pending() -> dict[str, Any]:
+    return {"pending": state.hydrogen.pending_decisions()}
+
+
+@app.get("/api/security/status")
+async def api_security_status() -> dict[str, Any]:
+    return {
+        "kill_switch": state.kill_switch.status(),
+        "invariants": state.verifier.status(),
+        "hysteresis": state.hysteresis.status(),
+        "audit_chain": state.audit_log.verify_chain(),
+        "audit_tail": state.audit_log.tail(limit=25),
+        "pending_decisions": state.hydrogen.pending_decisions(),
+    }
+
+
+@app.post("/api/security/killswitch")
+async def api_security_killswitch(payload: KillSwitchRequest) -> dict[str, Any]:
+    if payload.active:
+        ks = state.kill_switch.engage(payload.reason)
+        state.audit_log.append(
+            event_type="SECURITY",
+            actor="operator",
+            action="KILL_SWITCH_ENGAGE",
+            status="ENGAGED",
+            payload=ks,
+        )
+    else:
+        ks = state.kill_switch.release("operator")
+        state.audit_log.append(
+            event_type="SECURITY",
+            actor="operator",
+            action="KILL_SWITCH_RELEASE",
+            status="RELEASED",
+            payload=ks,
+        )
+    return {"ok": True, "kill_switch": ks}
+
+
+@app.get("/api/security/audit/verify")
+async def api_security_audit_verify() -> dict[str, Any]:
+    return state.audit_log.verify_chain()
+
+
+@app.get("/api/config/llm")
+async def api_get_llm_config() -> dict[str, Any]:
+    return state.hydrogen.llm_status()
+
+
+@app.post("/api/config/llm")
+async def api_set_llm_config(payload: LLMConfigRequest) -> dict[str, Any]:
+    updated = state.hydrogen.configure_llm(
+        base_url=payload.base_url,
+        api_key=payload.api_key,
+        model=payload.model,
+    )
+    return {"ok": True, "llm": updated}
+
+
+@app.post("/api/commercial/generate-quote")
+async def api_generate_commercial_quote(payload: ClientQuoteRequest) -> dict[str, Any]:
+    """Compute live ROI payback and generate Print-to-PDF HTML + Markdown client proposal."""
+    slug = re.sub(r"[^a-z0-9]+", "_", payload.customer_name.lower()).strip("_") or "client"
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    monthly_packs = payload.line_speed_ppm * 60.0 * 8.0 * payload.shifts_per_day * 26.0
+    monthly_scrap_loss = monthly_packs * (payload.current_scrap_pct / 100.0) * payload.unit_cost_inr
+    # Conservative 65% scrap + escape reduction from inline OCR & label/cap rejection
+    monthly_savings = monthly_scrap_loss * 0.65
+    annual_savings = monthly_savings * 12.0
+    gst_inr = payload.station_price_inr * 0.18
+    grand_total_inr = payload.station_price_inr + gst_inr
+    payback_months = round(payload.station_price_inr / max(monthly_savings, 1.0), 1)
+    amc_inr = round(payload.station_price_inr * 0.10, 0)
+
+    QUOTES_DIR.mkdir(parents=True, exist_ok=True)
+    html_path = QUOTES_DIR / f"{slug}_quote.html"
+    md_path = QUOTES_DIR / f"{slug}_quote.md"
+
+    md_text = f"""# VisionGuard Edge (`VG-OCR-01`) — Commercial Proposal
+
+- **Prepared For:** {payload.customer_name} ({payload.plant_location})
+- **Date:** {now_iso} | **Validity:** 30 Days
+- **Station Price:** ₹{payload.station_price_inr:,.0f} + 18% GST (₹{gst_inr:,.0f}) = **₹{grand_total_inr:,.0f}**
+- **Optional AMC:** ₹{amc_inr:,.0f}/year + GST
+
+## ROI & Payback Summary
+- **Line Speed:** {payload.line_speed_ppm:.0f} PPM ({payload.shifts_per_day} shifts/day, 26 days/mo → {monthly_packs:,.0f} packs/mo)
+- **Estimated Monthly Savings (65% defect/scrap reduction):** **₹{monthly_savings:,.0f} / month**
+- **Estimated Annual Savings:** **₹{annual_savings:,.0f} / year**
+- **Estimated CapEx Payback:** **{payback_months} months**
+
+## Payment Milestones
+- **30% on PO** (₹{payload.station_price_inr * 0.30:,.0f} + GST)
+- **40% on FAT & Dispatch** (₹{payload.station_price_inr * 0.40:,.0f} + GST)
+- **30% on SAT & 48-Hr Shadow Sign-off** (₹{payload.station_price_inr * 0.30:,.0f} + GST)
+"""
+    md_path.write_text(md_text, encoding="utf-8")
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>VisionGuard Edge Quote — {payload.customer_name}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #0f172a; max-width: 820px; margin: 32px auto; padding: 24px; line-height: 1.5; }}
+    .hdr {{ display: flex; justify-content: space-between; border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px; }}
+    .badge {{ background: #0284c7; color: #fff; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; }}
+    .grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0; }}
+    .card {{ background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px; }}
+    .card .lbl {{ font-size: 11px; text-transform: uppercase; color: #475569; }}
+    .card .val {{ font-size: 22px; font-weight: 800; color: #0f172a; margin-top: 4px; }}
+    table {{ width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px; }}
+    th, td {{ border: 1px solid #cbd5e1; padding: 10px; text-align: left; }}
+    th {{ background: #f1f5f9; }}
+    @media print {{ .no-print {{ display: none; }} body {{ margin: 0; }} }}
+  </style>
+</head>
+<body>
+  <div class="no-print" style="text-align:right;margin-bottom:12px;">
+    <button onclick="window.print()" style="background:#0284c7;color:#fff;border:none;padding:8px 16px;border-radius:8px;font-weight:700;cursor:pointer;">Print / Save as PDF</button>
+  </div>
+  <div class="hdr">
+    <div>
+      <h1 style="margin:0;font-size:22px;">VisionGuard Edge — Commercial Quotation</h1>
+      <div style="font-size:13px;color:#475569;">Model VG-OCR-01 · Inline Batch/Expiry OCR + Label &amp; Cap Verification</div>
+    </div>
+    <div style="text-align:right;">
+      <span class="badge">48-HR FREE SHADOW TRIAL</span>
+      <div style="font-size:12px;margin-top:6px;">Date: {now_iso} · Valid 30 Days</div>
+    </div>
+  </div>
+  <p><strong>Prepared For:</strong> {payload.customer_name} &nbsp;|&nbsp; <strong>Plant:</strong> {payload.plant_location}</p>
+  <div class="grid">
+    <div class="card"><div class="lbl">Station Price (Ex-GST)</div><div class="val">₹{payload.station_price_inr:,.0f}</div></div>
+    <div class="card"><div class="lbl">Est. Monthly Savings</div><div class="val" style="color:#059669;">₹{monthly_savings:,.0f}</div></div>
+    <div class="card"><div class="lbl">Estimated Payback</div><div class="val" style="color:#0284c7;">{payback_months} Months</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Item</th><th>Scope</th><th>Amount (INR)</th></tr></thead>
+    <tbody>
+      <tr><td><strong>VG-OCR-01 Turnkey Station</strong></td><td>60–90 PPM Inline OCR + Label/Cap Check, 3-Reject Interlock, WhatsApp Alerts, 12-Mo Warranty</td><td>₹{payload.station_price_inr:,.0f}</td></tr>
+      <tr><td>GST @ 18%</td><td>HSN/SAC 8471 / 998314</td><td>₹{gst_inr:,.0f}</td></tr>
+      <tr><td colspan="2"><strong>Grand Total (Inclusive of GST)</strong></td><td><strong>₹{grand_total_inr:,.0f}</strong></td></tr>
+    </tbody>
+  </table>
+  <p style="font-size:13px;"><strong>Payment Milestones:</strong> 30% on PO · 40% on FAT &amp; Dispatch · 30% on SAT &amp; 48-Hr Shadow Sign-off. Optional AMC: ₹{amc_inr:,.0f}/year + GST.</p>
+  <p style="font-size:12px;color:#475569;">ROI Basis: {payload.line_speed_ppm:.0f} PPM × {payload.shifts_per_day} shifts/day × 26 days = {monthly_packs:,.0f} packs/mo at {payload.current_scrap_pct}% scrap rate (₹{payload.unit_cost_inr}/pack) with conservative 65% defect reduction (₹{annual_savings:,.0f}/yr).</p>
+</body>
+</html>
+"""
+    html_path.write_text(html_doc, encoding="utf-8")
+
+    return {
+        "ok": True,
+        "customer_name": payload.customer_name,
+        "plant_location": payload.plant_location,
+        "quote_html_path": str(html_path),
+        "quote_md_path": str(md_path),
+        "quote_url": f"/releases/quotes/{html_path.name}",
+        "pricing": {
+            "station_price_inr": round(payload.station_price_inr, 2),
+            "gst_inr": round(gst_inr, 2),
+            "grand_total_inr": round(grand_total_inr, 2),
+            "amc_yearly_inr": amc_inr,
+        },
+        "roi": {
+            "monthly_packs": int(monthly_packs),
+            "monthly_savings_inr": round(monthly_savings, 0),
+            "annual_savings_inr": round(annual_savings, 0),
+            "payback_months": payback_months,
+        },
     }
 
 

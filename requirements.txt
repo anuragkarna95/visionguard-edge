@@ -21,3 +21,6 @@ openvino>=2024.4.0
 pymodbus>=3.7.2
 pyserial>=3.5
 sounddevice>=0.5.0
+langgraph>=0.3.0
+langgraph-checkpoint-sqlite>=2.0.0
+langchain-openai>=0.3.0

@@ -16,6 +16,9 @@ __pycache__/
 data/visionguard.db
 data/visionguard.db-shm
 data/visionguard.db-wal
+data/langgraph_checkpoints.db*
+data/agent_audit.jsonl
+data/KILL_SWITCH
 data/models/*
 data/defects/*
 data/calibration/*
@@ -26,6 +29,12 @@ data/evals/*
 !data/calibration/.gitkeep
 !data/active_learning/.gitkeep
 !data/evals/.gitkeep
+
+# Frontend build deps & generated release bundles
+frontend-app/node_modules/
+frontend-app/dist/
+releases/
+data/po_pytest.xml
 
 # OS / IDE
 .DS_Store

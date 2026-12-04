@@ -18,6 +18,7 @@ import httpx
 import numpy as np
 
 from backend.config import Settings
+from backend.contcore import ContCoreMemoryBank
 
 logger = logging.getLogger("visionguard.engine")
 
@@ -159,7 +160,11 @@ class PatchCoreEngine:
         self._backbone_ready = threading.Event()
         self._backbone_error: Optional[str] = None
 
-        # Active memory bank (Global + Autonomous Foveated High-Res Micro-Zoom Coreset)
+        # Active memory bank (Global + Autonomous Foveated High-Res Micro-Zoom Coreset + ContCore O(1) Bank)
+        self.contcore = ContCoreMemoryBank(
+            max_vectors=2048,
+            bank_path=settings.MODELS_DIR / "contcore_bank.npz",
+        )
         self._coreset: Optional[np.ndarray] = None
         self._fovea_coreset: Optional[np.ndarray] = None
         self._score_low: float = 0.12
@@ -586,6 +591,9 @@ class PatchCoreEngine:
             self._calibration_samples = valid_images
             self.active_sku = sku
 
+        # Mirror into O(1) ContCore incremental memory bank for multi-SKU sharding
+        self.contcore.incremental_update(coreset, sku=sku)
+
         self.calibration_state.update(
             {
                 "status": "COMPLETED",
@@ -720,6 +728,25 @@ class PatchCoreEngine:
             runtime_backend=backend,
         )
 
+    def absorb_normal_frames(
+        self,
+        sku: str,
+        frames_bgr: list[np.ndarray],
+    ) -> dict[str, Any]:
+        """Incrementally absorb verified normal frames into ContCore without full retraining."""
+        if not frames_bgr:
+            raise ValueError("No frames provided for incremental absorption.")
+        self.ensure_backbone_ready(timeout=120.0)
+        extracted = [self._extract_patches(f) for f in frames_bgr if f is not None]
+        if not extracted:
+            raise ValueError("No valid frames could be processed.")
+        stacked = np.concatenate(extracted, axis=0)
+        res = self.contcore.incremental_update(stacked, sku=sku)
+        with self._lock:
+            self.active_sku = sku
+            self._calibrated = True
+        return res
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -731,8 +758,13 @@ class PatchCoreEngine:
                 "calibrated_at": self._calibrated_at,
                 "calibration_samples": self._calibration_samples,
                 "coreset_size": int(self._coreset.shape[0]) if self._coreset is not None else 0,
+                "contcore": self.contcore.status(),
                 "calibration_state": self.calibration_state,
             }
+
+
+# Alias for scalable VisionGuardEngine API
+VisionGuardEngine = PatchCoreEngine
 
 
 class SecondaryInspector:

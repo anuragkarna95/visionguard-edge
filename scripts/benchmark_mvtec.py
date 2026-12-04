@@ -90,7 +90,7 @@ def main() -> int:
         print(f"ERROR: Found only {len(train_images)} training images in {train_good_dir}.", file=sys.stderr)
         return 1
 
-    print(f"[VisionGuard Edge] Initializing PatchCoreEngine (WideResNet50-2)...")
+    print("[VisionGuard Edge] Initializing PatchCoreEngine (WideResNet50-2)...")
     engine = PatchCoreEngine(settings, lazy_backbone=False)
     backend_name = engine.ensure_backbone_ready(timeout=300.0)
     print(f"[VisionGuard Edge] Active Runtime Backend: {backend_name}")
