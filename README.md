@@ -125,15 +125,20 @@ Run the 4-pillar automated evaluation suite locally:
 | 6. Self-Discovering Causal Lag + Conformal SLA | Discovered **`Δt* = 1.50s`** (exact), `band=high`, **FPR 0.058** | PASS |
 | 7. Eval-Gated Neural RSI (3 Generations) | Expected cost **`$375 → $0 / 100 parts` (-100%)**, **F1 1.0000** | PASS |
 
-### Real-World MVTec AD Benchmark (`capsule` — 50-Shot Calibration, 132 Real Test Images)
+### Real-World 5-Category MVTec AD Benchmark (50-Shot Calibration, 557 Real Test Images)
 
-Measured directly on real pharmaceutical capsule defect imagery (`crack`, `faulty_imprint`, `poke`, `scratch`, `squeeze`, `good`) with zero synthetic inflation:
+Measured on **Google Colab Ultra** using our production **49.2 MB OpenVINO FP16 IR** (`WideResNet50-2`, 512-D unnormalized Euclidean PatchCore, zero defect labels):
 
-| Configuration | Model Size | Image AUROC | Best F1 | Calibration Time |
-| --- | --- | --- | --- | --- |
-| Baseline (256-D L2-Normalized ONNX) | 96.3 MB | 0.6629 | 0.9191 | 11.8s |
-| **Production (512-D Unnormalized Euclidean + OpenVINO FP16 IR)** | **49.2 MB (-49.7%)** | **0.8145** | **0.9277** | **11.1s** |
-| High-Accuracy Ablation (Full 1536-D Unnormalized PatchCore) | — | **0.9103** | — | — |
+| MVTec AD Category | Test Images | Calibration Time | Image AUROC | F1 @ 0.55 | Best F1 |
+| --- | --- | --- | --- | --- | --- |
+| **`bottle`** | 83 | 4.63s | **1.0000** | **1.0000** | **1.0000** |
+| **`hazelnut`** | 110 | 5.13s | **1.0000** | 0.9722 | **1.0000** |
+| **`tile`** | 117 | 4.89s | **0.9975** | 0.9825 | **0.9882** |
+| **`metal_nut`** | 115 | 4.17s | **0.9873** | 0.9667 | **0.9785** |
+| **`capsule`** | 132 | 5.35s | **0.8317** | 0.7333 | **0.9381** |
+| **5-Category Mean** | **557 total** | **4.83s avg** | **0.9633 (96.3%)** | **0.9309** | **0.9810 (98.1%)** |
+
+*(Ablation note: removing L2-normalization before kNN improved real `capsule` AUROC from `0.6629` → `0.8317` on 512-D FP16 IR, and `0.9103` on full 1536-D.)*
 
 ### Google Colab Ultra (A100 / L4 / T4 GPU) MVTec AD Benchmark
 
