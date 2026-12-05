@@ -37,7 +37,7 @@ from backend.copilot import GroundedPlantCopilot, format_prometheus_metrics
 from backend.database import InspectionDatabase
 from backend.engine import PatchCoreEngine, SecondaryInspector, VisionGuardEngine
 from backend.hydrogen_agent import HydrogenControlPlane
-from backend.plc_trigger import PLCController
+from backend.plc_trigger import PLCController, RejectScheduler
 from backend.rsi_engine import RSIEvolutionManager
 from backend.security import (
     HashChainedAuditLog,
@@ -351,6 +351,7 @@ class ClientQuoteRequest(BaseModel):
 class AppState:
     db: InspectionDatabase
     plc: PLCController
+    reject_scheduler: RejectScheduler
     alerts: AlertDispatcher
     engine: PatchCoreEngine
     secondary: SecondaryInspector
@@ -393,6 +394,7 @@ async def lifespan(_app: FastAPI):
     state.plc_cooldown_ms = settings.PLC_COOLDOWN_MS
     state.db = InspectionDatabase(settings.DB_PATH)
     state.plc = PLCController(settings)
+    state.reject_scheduler = RejectScheduler(plc=state.plc, settings=settings)
     state.alerts = AlertDispatcher(settings)
     state.engine = VisionGuardEngine(settings, lazy_backbone=True)
     state.secondary = SecondaryInspector(settings)
@@ -495,6 +497,7 @@ async def lifespan(_app: FastAPI):
         conformal=state.conformal,
         cost_controller=state.cost_controller,
         rsi_manager=state.rsi_manager,
+        reject_scheduler=state.reject_scheduler,
     )
     state.supervisor.start()
 
@@ -537,6 +540,7 @@ async def lifespan(_app: FastAPI):
     state.hydrogen.close()
     state.audio_grabber.stop()
     state.grabber.stop()
+    state.reject_scheduler.close()
     state.plc.close()
     await state.alerts.close()
     state.db.close()
@@ -656,6 +660,7 @@ async def api_status() -> dict[str, Any]:
         "rsi": state.rsi_manager.status(),
         "engine": state.engine.status(),
         "plc": state.plc.status(),
+        "reject_scheduler": state.reject_scheduler.status(),
         "security": {
             "kill_switch": state.kill_switch.status(),
             "invariants": state.verifier.status(),

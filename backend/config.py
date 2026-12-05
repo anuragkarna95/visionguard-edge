@@ -69,8 +69,14 @@ class Settings(BaseSettings):
     MODBUS_PORT: int = 502
     MODBUS_UNIT_ID: int = 1
     PLC_COIL_ADDRESS: int = 1
+    ALARM_TOWER_COIL_ADDRESS: int = 2
     PLC_PULSE_MS: int = Field(default=50, ge=5, le=2000)
     PLC_COOLDOWN_MS: int = Field(default=500, ge=500, le=60000)
+    TRACKING_MODE: Literal["VELOCITY", "ENCODER"] = "VELOCITY"
+    CAMERA_TO_EJECTOR_MM: float = Field(default=0.0, ge=0.0, le=10000.0)
+    BELT_SPEED_MM_S: float = Field(default=500.0, ge=1.0, le=10000.0)
+    CAMERA_TO_EJECTOR_TICKS: int = Field(default=0, ge=0, le=1000000)
+    REJECT_VERIFY_TIMEOUT_MS: int = Field(default=0, ge=0, le=10000)
     SERIAL_PORT: str = "/dev/ttyUSB0"
     SERIAL_BAUDRATE: int = 9600
 
@@ -94,9 +100,11 @@ class Settings(BaseSettings):
     WHATSAPP_AUTH_TOKEN: str = ""
     ALERT_COOLDOWN_SECONDS: float = 15.0
 
-    # Autonomous Closed-Loop Supervision
+    # Autonomous Closed-Loop Supervision (Audit-Hardened)
     AUTONOMOUS_ENABLED: bool = True
-    AUTO_CALIBRATE_ON_BOOT: bool = True
+    AUTO_CALIBRATE_ON_BOOT: bool = False
+    ADVISORY_ONLY: bool = True
+    AUTONOMOUS_MAX_DELTA: float = Field(default=0.05, ge=0.01, le=0.05)
     AUTO_CALIBRATE_FRAMES: int = Field(default=24, ge=6, le=60)
     DRIFT_WINDOW_SIZE: int = Field(default=80, ge=20, le=500)
     DRIFT_REJECT_CEILING: float = Field(default=0.45, ge=0.15, le=0.90)

@@ -154,6 +154,7 @@ class PatchCoreEngine:
         self._lock = threading.RLock()
         self._fallback = _FallbackPatchExtractor()
         self._ov_compiled: Any = None
+        self._ov_infer_request: Any = None
         self._ort_session: Any = None
         self._ort_input_name: str = "input"
         self._runtime_backend: str = "opencv_fallback"
@@ -291,11 +292,13 @@ class PatchCoreEngine:
                 "CPU",
                 {"PERFORMANCE_HINT": "LATENCY"},
             )
-            # Warmup run
+            infer_req = compiled.create_infer_request()
+            # Warmup run using zero-copy share_inputs=True
             dummy = np.zeros((1, 3, INPUT_SIZE, INPUT_SIZE), dtype=np.float32)
-            _ = compiled([dummy])
+            _ = infer_req.infer({0: dummy}, share_inputs=True)
             with self._lock:
                 self._ov_compiled = compiled
+                self._ov_infer_request = infer_req
                 self._runtime_backend = (
                     "openvino_cpu_fp16" if model_path == self.ir_fp16_path else "openvino_cpu"
                 )
@@ -340,7 +343,14 @@ class PatchCoreEngine:
             self._backbone_error = str(exc)
 
     def _extract_patches(self, frame_bgr: np.ndarray) -> np.ndarray:
-        """Extract (784, D) L2-normalized patch embeddings from a BGR frame."""
+        """Extract (784, D) patch embeddings using OpenVINO InferRequest (share_inputs=True)."""
+        if self._ov_infer_request is not None:
+            inp = np.ascontiguousarray(_preprocess_bgr(frame_bgr), dtype=np.float32)
+            with self._lock:
+                out = self._ov_infer_request.infer({0: inp}, share_inputs=True)
+                arr = next(iter(out.values()))[0]
+            return np.ascontiguousarray(arr, dtype=np.float32)
+
         if self._ov_compiled is not None:
             inp = _preprocess_bgr(frame_bgr)
             out = self._ov_compiled([inp])[0]
@@ -576,8 +586,11 @@ class PatchCoreEngine:
             "mad_raw_score": round(mad_s, 6),
             "elapsed_seconds": elapsed_s,
             "calibrated_at": calibrated_at,
+            "baseline_threshold": float(self.settings.ANOMALY_THRESHOLD),
         }
-        (sku_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        meta_text = json.dumps(meta, indent=2)
+        (sku_dir / "meta.json").write_text(meta_text, encoding="utf-8")
+        (sku_dir / "model_meta.json").write_text(meta_text, encoding="utf-8")
 
         with self._lock:
             self._coreset = coreset

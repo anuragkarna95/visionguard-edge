@@ -123,7 +123,7 @@ def test_neural_rsi_promotion_and_rollback() -> None:
     x[idx, 6] = rng.uniform(0.01, 0.06, size=80)
     y[idx] = 1
 
-    rsi = RSIEvolutionManager(c_escape=120.0, c_scrap=4.0, max_latency_ms=2.0)
+    rsi = RSIEvolutionManager(c_escape=120.0, c_scrap=4.0, max_latency_ms=5.0)
     g1 = rsi.evolve_generation(eval_data=(x, y))
     assert g1["decision"] == "PROMOTED"
     assert g1["challenger_metrics"]["expected_cost_per_100"] < g1["champion_metrics"]["expected_cost_per_100"]

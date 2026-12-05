@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import re
 import time
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import cv2
@@ -29,7 +31,7 @@ from backend.causal_conformal import (
 from backend.config import Settings
 from backend.database import InspectionDatabase
 from backend.engine import PatchCoreEngine, SecondaryInspector, escalate_to_vlm
-from backend.plc_trigger import PLCController
+from backend.plc_trigger import PLCController, RejectScheduler
 from backend.rsi_engine import RSIEvolutionManager
 
 logger = logging.getLogger("visionguard.autonomous")
@@ -79,6 +81,70 @@ class PartPresenceGate:
         if self.frames_seen == 0:
             return 0.0
         return round((self.frames_skipped / self.frames_seen) * 100.0, 1)
+
+
+class ActiveLearningGovernanceGate:
+    """Governance gate for `data/active_learning/`: blocks unverified, low-conf, or duplicate crops."""
+
+    def __init__(self, min_confidence: float = 0.60, max_hamming_dup: int = 4) -> None:
+        self.min_confidence = float(min_confidence)
+        self.max_hamming_dup = int(max_hamming_dup)
+        self._seen_hashes: list[int] = []
+
+    @staticmethod
+    def compute_dhash(image_bgr: np.ndarray) -> int:
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
+        small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+        diff = small[:, 1:] > small[:, :-1]
+        bits = 0
+        for b in diff.flatten():
+            bits = (bits << 1) | int(bool(b))
+        return bits
+
+    @staticmethod
+    def _hamming(a: int, b: int) -> int:
+        return int((a ^ b).bit_count())
+
+    def validate_crop(
+        self,
+        crop_bgr: np.ndarray,
+        metadata: dict[str, Any],
+    ) -> tuple[bool, str, str]:
+        """Return (allowed, reason, phash_hex). Strictly requires verified_by_human == True."""
+        if metadata.get("verified_by_human") is not True:
+            return False, "REJECTED_UNVERIFIED: explicit verified_by_human=true required", ""
+
+        conf = float(metadata.get("confidence", 0.0))
+        if conf < self.min_confidence:
+            return False, f"REJECTED_LOW_CONFIDENCE: {conf:.2f} < {self.min_confidence:.2f}", ""
+
+        phash = self.compute_dhash(crop_bgr)
+        for existing in self._seen_hashes:
+            if self._hamming(phash, existing) <= self.max_hamming_dup:
+                return False, "REJECTED_DUPLICATE: perceptual hash collision", f"{phash:016x}"
+
+        self._seen_hashes.append(phash)
+        return True, "APPROVED_FOR_CORESET", f"{phash:016x}"
+
+    def filter_directory(self, active_learning_dir: Path) -> list[tuple[np.ndarray, dict[str, Any]]]:
+        """Scan an active_learning directory and return ONLY human-verified, unique, high-conf crops."""
+        approved: list[tuple[np.ndarray, dict[str, Any]]] = []
+        for label_file in sorted(Path(active_learning_dir).rglob("*.json")):
+            try:
+                meta = json.loads(label_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            crop_name = meta.get("crop_file")
+            crop_path = label_file.parent / crop_name if crop_name else label_file.with_suffix(".jpg")
+            if not crop_path.exists():
+                continue
+            img = cv2.imread(str(crop_path))
+            if img is None:
+                continue
+            ok, _reason, _phash = self.validate_crop(img, meta)
+            if ok:
+                approved.append((img, meta))
+        return approved
 
 
 def _draw_hud(
@@ -158,12 +224,14 @@ class AutonomousSupervisor:
         conformal: Optional[AdaptiveConformalCalibrator] = None,
         cost_controller: Optional[CostOptimalController] = None,
         rsi_manager: Optional[RSIEvolutionManager] = None,
+        reject_scheduler: Optional[RejectScheduler] = None,
     ) -> None:
         self.settings = settings
         self.grabber = grabber
         self.engine = engine
         self.secondary = secondary
         self.plc = plc
+        self.reject_scheduler = reject_scheduler
         self.alerts = alerts
         self.db = db
         self._get_thresholds = get_thresholds
@@ -178,11 +246,15 @@ class AutonomousSupervisor:
         self.conformal = conformal or AdaptiveConformalCalibrator()
         self.cost_controller = cost_controller or CostOptimalController()
         self.rsi_manager = rsi_manager or RSIEvolutionManager(db_log_cb=db.log_rsi_generation)
+        self.al_gate = ActiveLearningGovernanceGate(min_confidence=0.60)
         self.part_gating_enabled: bool = settings.PART_GATING_ENABLED
         self.presence_gate = PartPresenceGate(
             motion_threshold=settings.PART_MOTION_THRESHOLD,
             heartbeat_s=settings.PART_HEARTBEAT_SECONDS,
         )
+        self.baseline_threshold: float = self._load_baseline_threshold()
+        self.max_delta: float = min(0.05, float(settings.AUTONOMOUS_MAX_DELTA))
+        self.pending_diagnostic_proposals: list[dict[str, Any]] = []
 
         self.enabled: bool = settings.AUTONOMOUS_ENABLED
         self.phase: str = "INITIALIZING"
@@ -328,8 +400,30 @@ class AutonomousSupervisor:
         finally:
             self.phase = "MONITORING"
 
+    def _load_baseline_threshold(self) -> float:
+        """Load calibrated baseline_threshold from model_meta.json (fallback to current threshold)."""
+        sku = _safe_sku(getattr(self.engine, "active_sku", self.settings.ACTIVE_SKU))
+        meta_path = self.settings.MODELS_DIR / sku / "model_meta.json"
+        if meta_path.exists():
+            try:
+                data = json.loads(meta_path.read_text(encoding="utf-8"))
+                if "baseline_threshold" in data:
+                    return float(data["baseline_threshold"])
+            except Exception:
+                pass
+        cur, _ = self._get_thresholds()
+        return float(cur)
+
+    def apply_clamped_threshold(self, proposed_threshold: float) -> float:
+        """Hard-clamp any automated threshold adjustment to ±0.05 around baseline_threshold."""
+        lo = max(0.15, self.baseline_threshold - self.max_delta)
+        hi = min(0.90, self.baseline_threshold + self.max_delta)
+        clamped = round(float(np.clip(proposed_threshold, lo, hi)), 4)
+        self._set_threshold(clamped)
+        return clamped
+
     def _evaluate_drift_and_heal(self) -> None:
-        """Closed-loop drift detector & threshold self-healer."""
+        """Audit-hardened drift monitor: NEVER relaxes threshold on spike; raises LINE_ALARM + Coil 0x02."""
         if len(self._scores_win) < max(20, self.settings.DRIFT_WINDOW_SIZE // 2):
             self.drift_index = 0.0
             return
@@ -340,7 +434,6 @@ class AutonomousSupervisor:
         p50_score = float(np.median(scores))
         p95_lat = float(np.percentile(self._latency_win, 95)) if self._latency_win else 0.0
 
-        # Drift index in [0.0, 1.0]: combines reject-rate excess and median baseline shift
         self.drift_index = round(
             float(np.clip(0.6 * reject_rate + 0.4 * max(0.0, p50_score - 0.20) * 2.0, 0.0, 1.0)),
             3,
@@ -363,29 +456,37 @@ class AutonomousSupervisor:
         ):
             self._last_drift_action_at = now
             cur_thresh, _ = self._get_thresholds()
-            # Damped self-healing step toward normal p75 + margin, bounded in [0.35, 0.85]
-            p75 = float(np.percentile(scores, 75))
-            new_thresh = round(float(np.clip(max(cur_thresh + 0.05, p75 + 0.12), 0.35, 0.85)), 3)
-            if abs(new_thresh - cur_thresh) >= 0.01:
-                self._set_threshold(new_thresh)
-                self.drift_recoveries += 1
-                self.phase = "DRIFT_RECOVERY"
-                self.db.log_autonomous_event(
-                    event_type="DRIFT_SELF_HEAL",
-                    severity="WARNING",
-                    message=(
-                        f"High reject rate ({reject_rate*100:.1f}%) detected; "
-                        f"auto-adjusted threshold {cur_thresh:.2f} -> {new_thresh:.2f}."
-                    ),
-                    metrics={
-                        "reject_rate": round(reject_rate, 3),
-                        "p50_score": round(p50_score, 3),
-                        "old_threshold": cur_thresh,
-                        "new_threshold": new_thresh,
-                    },
-                )
-                self._defects_win.clear()
-                self.phase = "MONITORING"
+            # Audit Remediation: DO NOT relax threshold or auto-recalibrate on reject spike!
+            # Transition to LINE_ALARM, energize Coil 0x02 (Alarm Tower), and queue human diagnostic proposal.
+            self.phase = "LINE_ALARM"
+            self.drift_recoveries += 1
+            alarm_evt = self.plc.trigger_alarm_tower(True)
+            proposal = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "type": "DIAGNOSTIC_PROPOSAL_READ_ONLY",
+                "requires_human_approval": True,
+                "current_threshold": cur_thresh,
+                "baseline_threshold": self.baseline_threshold,
+                "clamped_bounds": [
+                    round(self.baseline_threshold - self.max_delta, 4),
+                    round(self.baseline_threshold + self.max_delta, 4),
+                ],
+                "reject_rate": round(reject_rate, 3),
+                "p50_score": round(p50_score, 3),
+                "alarm_tower": alarm_evt,
+                "recommended_action": "Inspect conveyor lighting/optics and approve recalibration via HMI.",
+            }
+            self.pending_diagnostic_proposals.append(proposal)
+            self.db.log_autonomous_event(
+                event_type="LINE_ALARM",
+                severity="CRITICAL",
+                message=(
+                    f"LINE_ALARM: Reject spike ({reject_rate*100:.1f}%) detected; Coil 0x02 energized. "
+                    f"Threshold held at {cur_thresh:.2f} (human diagnostic approval required)."
+                ),
+                metrics=proposal,
+            )
+            self._defects_win.clear()
 
     async def _loop(self) -> None:
         last_fid = -1
@@ -400,15 +501,16 @@ class AutonomousSupervisor:
                     await asyncio.sleep(0.15)
                     continue
 
-                # One-time autonomous calibration on boot once backbone is ready
+                # Automatic zero-touch recalibration from unverified live frames is disabled by default
                 if (
                     self.settings.AUTO_CALIBRATE_ON_BOOT
+                    and not self.settings.ADVISORY_ONLY
                     and not self._boot_cal_attempted
                     and not self.engine.status()["calibrated"]
                     and self.engine.status()["backbone_ready"]
                 ):
                     self._boot_cal_attempted = True
-                    await self._run_auto_calibration(reason="zero-touch boot calibration")
+                    await self._run_auto_calibration(reason="explicit opt-in boot calibration")
                     continue
 
                 frame, fid = self.grabber.get_latest_frame()
@@ -473,27 +575,49 @@ class AutonomousSupervisor:
                 float(audio_m.hf_energy_ratio),
             )
 
-            fused_defect = fused_score >= thresh or kf["fusion_state"] == "CORRELATED_FAULT"
-            # Feed clear normal / defect observations into RSI experience buffer
-            if fused_score <= 0.25:
+            # Advisory-only mode: advanced telemetry loops remain strictly read-only/advisory
+            if self.settings.ADVISORY_ONLY:
+                decision_score = float(result.anomaly_score)
+                fused_defect = decision_score >= thresh
+                fused_severity = (
+                    "CRITICAL"
+                    if decision_score >= crit
+                    else ("WARNING" if fused_defect else "OK")
+                )
+            else:
+                decision_score = fused_score
+                fused_defect = fused_score >= thresh or kf["fusion_state"] == "CORRELATED_FAULT"
+                fused_severity = (
+                    "CRITICAL"
+                    if (fused_score >= crit or kf["fusion_state"] == "CORRELATED_FAULT")
+                    else ("WARNING" if fused_defect else "OK")
+                )
+
+            # Feed clear normal / defect observations into advisory RSI experience buffer
+            if decision_score <= 0.25:
                 self.rsi_manager.add_experience(rsi_features, 0)
-            elif fused_score >= max(thresh + 0.12, 0.72) or kf["fusion_state"] == "CORRELATED_FAULT":
+            elif decision_score >= max(thresh + 0.12, 0.72):
                 self.rsi_manager.add_experience(rsi_features, 1)
-            fused_severity = (
-                "CRITICAL"
-                if (fused_score >= crit or kf["fusion_state"] == "CORRELATED_FAULT")
-                else ("WARNING" if fused_defect else "OK")
-            )
 
             plc_ms = 0.0
             plc_triggered = False
             if fused_defect:
-                plc_evt = self.plc.trigger_reject()
-                plc_ms = float(plc_evt["latency_ms"])
-                plc_triggered = True
+                if self.reject_scheduler is not None:
+                    sched_evt = self.reject_scheduler.schedule_reject(
+                        score=decision_score,
+                        severity=fused_severity,
+                        inference_ms=result.inference_ms,
+                    )
+                    if sched_evt.get("fired_immediately") and "plc_event" in sched_evt:
+                        plc_ms = float(sched_evt["plc_event"]["latency_ms"])
+                    plc_triggered = True
+                else:
+                    plc_evt = self.plc.trigger_reject()
+                    plc_ms = float(plc_evt["latency_ms"])
+                    plc_triggered = True
 
             self.cycles_completed += 1
-            self._scores_win.append(fused_score)
+            self._scores_win.append(decision_score)
             self._defects_win.append(1 if fused_defect else 0)
             self._latency_win.append(result.inference_ms)
             self._evaluate_drift_and_heal()
