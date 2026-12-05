@@ -35,6 +35,11 @@ frontend-app/node_modules/
 frontend-app/dist/
 releases/
 data/po_pytest.xml
+data/ephemeral_datasets/
+
+# Proprietary IP & commercial pricing/outreach playbooks (NEVER push to public GitHub)
+proprietary/
+commercial/
 
 # OS / IDE
 .DS_Store

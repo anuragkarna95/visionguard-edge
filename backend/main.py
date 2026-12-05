@@ -367,6 +367,8 @@ class AppState:
     kill_switch: KillSwitch
     hysteresis: HysteresisMonitor
     hydrogen: HydrogenControlPlane
+    self_feeder: Any = None
+    self_feed_task: Optional[asyncio.Task[None]] = None
     supervisor: AutonomousSupervisor
     anomaly_threshold: float
     critical_threshold: float
@@ -495,8 +497,42 @@ async def lifespan(_app: FastAPI):
         rsi_manager=state.rsi_manager,
     )
     state.supervisor.start()
+
+    # Optional proprietary zero-care self-feeding & ephemeral cleanup loop (local-only, gitignored)
+    try:
+        from proprietary.self_feeding_daemon import SelfFeedingLearningManager
+
+        state.self_feeder = SelfFeedingLearningManager(
+            db=state.db,
+            audit_log=state.audit_log,
+            kill_switch=state.kill_switch,
+        )
+
+        async def _periodic_self_feed() -> None:
+            await asyncio.sleep(20.0)
+            while True:
+                try:
+                    await asyncio.to_thread(state.self_feeder.run_cycle, state.engine.active_sku)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Background self-feed cycle warning: %s", exc)
+                await asyncio.sleep(1800.0)  # Auto-run every 30 minutes
+
+        state.self_feed_task = asyncio.create_task(_periodic_self_feed(), name="self-feed-loop")
+        logger.info("Zero-care SelfFeedingLearningManager active (every 30 min, auto-cleanup enabled)")
+    except ImportError:
+        state.self_feeder = None
+        state.self_feed_task = None
+
     logger.info("VisionGuard Edge started on http://0.0.0.0:8000 (Autonomous=%s)", settings.AUTONOMOUS_ENABLED)
     yield
+    if state.self_feed_task is not None:
+        state.self_feed_task.cancel()
+        try:
+            await state.self_feed_task
+        except asyncio.CancelledError:
+            pass
     await state.supervisor.stop()
     state.hydrogen.close()
     state.audio_grabber.stop()
@@ -657,6 +693,14 @@ async def api_toggle_part_gating(payload: AutonomousToggleRequest) -> dict[str, 
 async def api_autonomous_recalibrate() -> dict[str, Any]:
     asyncio.create_task(state.supervisor._run_auto_calibration(reason="manual API trigger"))
     return {"started": True, "autonomous": state.supervisor.status()}
+
+
+@app.post("/api/autonomous/self-feed")
+async def api_autonomous_self_feed() -> dict[str, Any]:
+    if state.self_feeder is None:
+        return {"available": False, "message": "Self-feeding module is local-only (not installed in public build)."}
+    report = await asyncio.to_thread(state.self_feeder.run_cycle, state.engine.active_sku)
+    return {"available": True, "report": report}
 
 
 @app.get("/api/evals/latest")
